@@ -1,0 +1,181 @@
+"""Validated application settings.
+
+Environment-specific values live here and are validated once at startup so
+the service fails fast and loudly instead of misbehaving at runtime
+(e.g. forging JWTs with an empty secret).
+
+Never import raw os.getenv elsewhere — go through `settings`.
+"""
+
+import os
+
+from dotenv import load_dotenv
+
+# Track WHERE environment values came from so configuration errors can
+# tell the developer exactly which file to fix.
+DOTENV_PATH = load_dotenv(verbose=False) or None
+if not DOTENV_PATH:
+    try:
+        from dotenv import find_dotenv
+
+        candidate = find_dotenv(usecwd=True)
+        if candidate and os.path.isfile(candidate):
+            load_dotenv(candidate)
+            DOTENV_PATH = candidate
+    except Exception:
+        pass
+
+
+class ConfigurationError(Exception):
+    """Raised when critical configuration is missing or invalid."""
+
+
+def _int(name: str, default: str) -> int:
+    try:
+        return int(os.getenv(name, default))
+    except ValueError as error:
+        raise ConfigurationError(f"{name} must be an integer.") from error
+
+
+def _float(name: str, default: str) -> float:
+    try:
+        return float(os.getenv(name, default))
+    except ValueError as error:
+        raise ConfigurationError(f"{name} must be a number.") from error
+
+
+class Settings:
+    def __init__(self) -> None:
+        # Local development falls back to standard localhost MongoDB;
+        # production MUST set MONGO_URI explicitly (validated below).
+        self.mongo_uri = (
+            os.getenv("MONGO_URI") or "mongodb://localhost:27017"
+        )
+        self.database_name = os.getenv("DATABASE_NAME", "gitscrapper")
+
+        self.jwt_secret = os.getenv("JWT_SECRET")
+        self.jwt_algorithm = os.getenv("JWT_ALGORITHM", "HS256")
+        # Issuer/audience bind tokens to THIS deployment so tokens minted
+        # for another service sharing the same secret are rejected.
+        self.jwt_issuer = os.getenv("JWT_ISSUER", "gitscrapper")
+        self.jwt_audience = os.getenv("JWT_AUDIENCE", "gitscrapper-api")
+        self.access_token_expire_minutes = _int(
+            "ACCESS_TOKEN_EXPIRE_MINUTES", "30"
+        )
+
+        self.groq_api_key = os.getenv("GROQ_API_KEY")
+        self.groq_model = os.getenv("GROQ_MODEL", "openai/gpt-oss-120b")
+
+        self.groq_tpm_limit = _int("GROQ_TPM_LIMIT", "8000")
+        self.groq_tpm_safety_ratio = _float("GROQ_TPM_SAFETY_RATIO", "0.75")
+        self.groq_max_prompt_chars = _int("GROQ_MAX_PROMPT_CHARS", "7000")
+
+        self.github_token = os.getenv("GITHUB_TOKEN")
+
+        # Expensive-endpoint rate limits (requests per hour, sliding window).
+        # These endpoints burn GitHub quota, Groq TPM, CPU and background
+        # workers; defaults are set generously above normal interactive use.
+        self.rate_limit_ai_analyze_per_hour = _int(
+            "RATE_LIMIT_AI_ANALYZE_PER_HOUR", "30"
+        )
+        self.rate_limit_repo_analyze_per_hour = _int(
+            "RATE_LIMIT_REPO_ANALYZE_PER_HOUR", "10"
+        )
+        self.rate_limit_ai_analysis_start_per_hour = _int(
+            "RATE_LIMIT_AI_ANALYSIS_START_PER_HOUR", "6"
+        )
+        self.rate_limit_repo_ask_per_hour = _int(
+            "RATE_LIMIT_REPO_ASK_PER_HOUR", "60"
+        )
+        # Shared per-IP ceiling across all expensive endpoints (second
+        # dimension against multi-account abuse from one address).
+        self.rate_limit_ip_per_hour = _int("RATE_LIMIT_IP_PER_HOUR", "180")
+
+        # Comma-separated browser origins allowed by CORS.
+        self.cors_origins = [
+            origin.strip()
+            for origin in os.getenv(
+                "CORS_ORIGINS", "http://localhost:5173"
+            ).split(",")
+            if origin.strip()
+        ]
+
+        self.environment = os.getenv("ENVIRONMENT", "development")
+
+    def validate(self) -> None:
+        """Fail fast on configuration that would break security or core flows."""
+        errors: list[str] = []
+
+        if self.environment == "production" and not os.getenv("MONGO_URI"):
+            errors.append("MONGO_URI is required in production.")
+
+        if not self.jwt_secret:
+            errors.append(
+                "JWT_SECRET is required. Generate one with: "
+                "python -c \"import secrets; print(secrets.token_urlsafe(48))\""
+            )
+        elif len(self.jwt_secret) < 32:
+            errors.append(
+                "JWT_SECRET must be at least 32 characters "
+                f"(got {len(self.jwt_secret)}). Generate one with: "
+                "python -c \"import secrets; print(secrets.token_urlsafe(48))\""
+            )
+        elif self.jwt_secret.lower() in {"change_me", "secret", "changeme"}:
+            errors.append("JWT_SECRET is a known placeholder value.")
+
+        if self.jwt_algorithm not in {"HS256", "HS384", "HS512"}:
+            errors.append(
+                f"JWT_ALGORITHM '{self.jwt_algorithm}' is not supported."
+            )
+
+        if self.access_token_expire_minutes <= 0:
+            errors.append("ACCESS_TOKEN_EXPIRE_MINUTES must be positive.")
+
+        rate_limit_values = {
+            "RATE_LIMIT_AI_ANALYZE_PER_HOUR": self.rate_limit_ai_analyze_per_hour,
+            "RATE_LIMIT_REPO_ANALYZE_PER_HOUR": self.rate_limit_repo_analyze_per_hour,
+            "RATE_LIMIT_AI_ANALYSIS_START_PER_HOUR": self.rate_limit_ai_analysis_start_per_hour,
+            "RATE_LIMIT_REPO_ASK_PER_HOUR": self.rate_limit_repo_ask_per_hour,
+            "RATE_LIMIT_IP_PER_HOUR": self.rate_limit_ip_per_hour,
+        }
+        for name, value in rate_limit_values.items():
+            if value <= 0:
+                errors.append(f"{name} must be positive.")
+
+        if self.groq_max_prompt_chars < 1500:
+            errors.append("GROQ_MAX_PROMPT_CHARS must be at least 1500.")
+
+        if not self.groq_api_key and self.environment == "production":
+            errors.append("GROQ_API_KEY is required in production.")
+        if not self.github_token and self.environment == "production":
+            # Not fatal (public API works unauthenticated) but severely
+            # rate-limited; make deployments notice.
+            errors.append(
+                "GITHUB_TOKEN is strongly recommended in production "
+                "(60 req/hr unauthenticated vs 5000 authenticated)."
+            )
+
+        if errors:
+            source = f"\n(env file: {DOTENV_PATH})" if DOTENV_PATH else "\n(no .env file was found — create backend/.env from backend/.env.example)"
+            raise ConfigurationError(
+                "Invalid configuration:\n- " + "\n- ".join(errors) + source
+            )
+
+
+settings = Settings()
+
+# Version stamps folded into AI cache keys: bumping these invalidates every
+# cached AI artifact produced by an incompatible pipeline/prompt/model.
+PIPELINE_VERSION = "intelligence-v3"
+FILE_SUMMARY_PROMPT_VERSION = "evidence-grounded-v1"
+SYNTHESIS_PROMPT_VERSION = "validated-synthesis-v1"
+
+# Schema/pipeline identity for the ANALYSIS layer (jobs + results). Bump
+# when persisted analysis shape or semantics change incompatibly.
+ANALYSIS_PIPELINE_VERSION = PIPELINE_VERSION
+ANALYSIS_SCHEMA_VERSION = "2"
+
+# Identity for the INDEX layer: bump when indexed artifacts change meaning
+# (new fields downstream stages depend on, changed chunking, etc.). An index
+# built by an older schema is treated as stale and rebuilt.
+INDEX_SCHEMA_VERSION = "3"
