@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+﻿import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useLocation, useNavigate } from "react-router-dom";
 import {
   ArrowLeft,
@@ -20,8 +20,8 @@ import {
   Sparkles,
 } from "lucide-react";
 
-import { useAuth } from "../context/AuthContext";
-import { useRepository } from "../context/RepositoryContext";
+import { useAuth } from "../context/auth-context";
+import { useRepository } from "../context/repository-context";
 import {
   analyzeCodeWithAI,
   getFileContent,
@@ -91,9 +91,30 @@ const getRepositoryZipUrl = (repository) => {
   return `${repositoryUrl.replace(/\/$/, "")}/archive/refs/heads/${branch}.zip`;
 };
 
-const safeFileName = (value = "file") => {
-  return value.replace(/[<>:"/\\|?*\x00-\x1F]/g, "-");
-};
+const FILENAME_FORBIDDEN_CHARS = new Set([
+  "<",
+  ">",
+  ":",
+  '"',
+  "/",
+  "\\",
+  "|",
+  "?",
+  "*",
+]);
+
+const safeFileName = (value = "file") =>
+  Array.from(String(value))
+    .map((ch) => {
+      const code = ch.codePointAt(0);
+      // Control characters (C0 range) are replaced just like the forbidden
+      // punctuation, without embedding raw escapes in a regex literal.
+      if (code <= 0x1f || FILENAME_FORBIDDEN_CHARS.has(ch)) {
+        return "-";
+      }
+      return ch;
+    })
+    .join("");
 
 const RepositoryWorkspace = () => {
   const location = useLocation();
@@ -108,16 +129,35 @@ const RepositoryWorkspace = () => {
 
   const { repository: contextRepository } = useRepository();
 
-  const repository = location.state?.repository ||
-    contextRepository || null;
-  const initialFiles = location.state?.files || [];
+  const locationState = location.state;
+
+  // Navigation/context inputs are memoized so effect dependency arrays stay
+  // referentially stable between renders.
+  const repository = useMemo(
+    () => locationState?.repository || contextRepository || null,
+    [locationState, contextRepository]
+  );
+  const initialFiles = useMemo(
+    () => locationState?.files || [],
+    [locationState]
+  );
   const repositoryId = repository?.id || null;
+
+  const repositoryUrl = useMemo(
+    () => getRepositoryUrl(repository),
+    [repository]
+  );
 
   const [files, setFiles] = useState(initialFiles);
   const [loadingTree, setLoadingTree] = useState(
     initialFiles.length === 0
   );
   const [treeError, setTreeError] = useState("");
+  // Tracks which URL the currently displayed tree belongs to so "loading"
+  // can be derived synchronously during render (no setState in effects).
+  const [loadedTreeUrl, setLoadedTreeUrl] = useState(
+    initialFiles.length > 0 ? repositoryUrl : null
+  );
 
   // Indexed-files explorer state (Structure tab, "Index" view).
   const [treeViewMode, setTreeViewMode] = useState("tree");
@@ -128,6 +168,9 @@ const RepositoryWorkspace = () => {
   const [debouncedQuery, setDebouncedQuery] = useState("");
   const [symbolResults, setSymbolResults] = useState([]);
   const [roleFilter, setRoleFilter] = useState("");
+  // Tracks the last completed indexed-list request so the spinner can be
+  // derived during render instead of being switched on inside an effect.
+  const [loadedIndexedKey, setLoadedIndexedKey] = useState(null);
 
   const [selectedFile, setSelectedFile] = useState(null);
   const [fileContent, setFileContent] = useState("");
@@ -141,14 +184,36 @@ const RepositoryWorkspace = () => {
   const [aiError, setAiError] = useState("");
 
   const [activeTab, setActiveTab] = useState(
-    location.state?.initialTab || "overview"
+    locationState?.initialTab || "overview"
   );
   const [notice, setNotice] = useState("");
 
-  const repositoryUrl = useMemo(
-    () => getRepositoryUrl(repository),
-    [repository]
-  );
+  // Derived loading/error signals (render-time): keep spinner and error
+  // semantics identical to the previous effect-driven implementation
+  // without any synchronous setState inside effects.
+  const treeLoading =
+    loadingTree ||
+    Boolean(
+      repository &&
+        !initialFiles.length &&
+        repositoryUrl &&
+        loadedTreeUrl !== repositoryUrl &&
+        !treeError
+    );
+
+  const treeLoadError =
+    treeError ||
+    (repository && !repositoryUrl
+      ? "The repository URL is unavailable, so its file tree cannot be loaded."
+      : "");
+
+  const indexedRequestKey = `${repositoryId || ""}:${roleFilter || ""}`;
+
+  const indexedLoading =
+    loadingIndexed ||
+    (treeViewMode === "index" &&
+      Boolean(repositoryId) &&
+      loadedIndexedKey !== indexedRequestKey);
 
   const languageStats = useMemo(() => {
     const counts = {};
@@ -210,12 +275,9 @@ const RepositoryWorkspace = () => {
     setNotice(`${feature} is coming soon.`);
   };
 
-  const loadRepositoryTree = async () => {
+  // Manual refresh handler (event context — may setState synchronously).
+  const loadRepositoryTree = useCallback(async () => {
     if (!repositoryUrl) {
-      setTreeError(
-        "The repository URL is unavailable, so its file tree cannot be loaded."
-      );
-      setLoadingTree(false);
       return;
     }
 
@@ -225,11 +287,8 @@ const RepositoryWorkspace = () => {
     try {
       const response = await getRepositoryTree(repositoryUrl);
       const tree = response?.tree || [];
-      const repositoryFiles = tree.filter(
-        (item) => item.type === "blob"
-      );
-
-      setFiles(repositoryFiles);
+      setFiles(tree.filter((item) => item.type === "blob"));
+      setLoadedTreeUrl(repositoryUrl);
     } catch (error) {
       console.error("Failed to fetch repository tree:", error);
 
@@ -238,24 +297,52 @@ const RepositoryWorkspace = () => {
           error?.message ||
           "Unable to load the repository file tree."
       );
+      setLoadedTreeUrl(repositoryUrl);
     } finally {
       setLoadingTree(false);
     }
-  };
+  }, [repositoryUrl]);
 
   useEffect(() => {
-    if (!repository) {
+    if (!repository || !repositoryUrl || initialFiles.length > 0) {
       return;
     }
 
-    if (initialFiles.length > 0) {
-      setFiles(initialFiles);
-      setLoadingTree(false);
-      return;
-    }
+    let mounted = true;
 
-    loadRepositoryTree();
-  }, [repository?.id, repositoryUrl]);
+    // Inline async wrapper: every setState happens after the awaited
+    // request, keeping the effect body free of synchronous state updates.
+    const fetchTree = async () => {
+      try {
+        const response = await getRepositoryTree(repositoryUrl);
+
+        if (!mounted) return;
+
+        const tree = response?.tree || [];
+        setFiles(tree.filter((item) => item.type === "blob"));
+        setLoadedTreeUrl(repositoryUrl);
+        setTreeError("");
+      } catch (error) {
+        console.error("Failed to fetch repository tree:", error);
+
+        if (!mounted) return;
+
+        setTreeError(
+          error?.response?.data?.detail ||
+            error?.message ||
+            "Unable to load the repository file tree."
+        );
+        // Terminal state: stops the derived spinner.
+        setLoadedTreeUrl(repositoryUrl);
+      }
+    };
+
+    fetchTree();
+
+    return () => {
+      mounted = false;
+    };
+  }, [repository, repositoryUrl, initialFiles]);
 
   // Load indexed files whenever the Index view is opened or filters change.
   useEffect(() => {
@@ -264,28 +351,36 @@ const RepositoryWorkspace = () => {
     }
 
     let mounted = true;
-    setLoadingIndexed(true);
-    setIndexedListError("");
+    const requestKey = `${repositoryId}:${roleFilter || ""}`;
 
-    getIndexedFiles(repositoryId, {
-      sort: "importance",
-      limit: 300,
-      role: roleFilter || undefined,
-    })
-      .then((data) => {
-        if (mounted) setIndexedFiles(data.files || []);
-      })
-      .catch((error) => {
-        if (mounted) {
-          setIndexedListError(
-            error?.response?.data?.detail ||
-              "Unable to load the indexed file list."
-          );
-        }
-      })
-      .finally(() => {
+    const loadIndexedFiles = async () => {
+      try {
+        const data = await getIndexedFiles(repositoryId, {
+          sort: "importance",
+          limit: 300,
+          role: roleFilter || undefined,
+        });
+
+        if (!mounted) return;
+
+        setIndexedFiles(data.files || []);
+        setIndexedListError("");
+        setLoadedIndexedKey(requestKey);
+      } catch (error) {
+        if (!mounted) return;
+
+        setIndexedListError(
+          error?.response?.data?.detail ||
+            "Unable to load the indexed file list."
+        );
+        // Terminal state: stops the derived spinner.
+        setLoadedIndexedKey(requestKey);
+      } finally {
         if (mounted) setLoadingIndexed(false);
-      });
+      }
+    };
+
+    loadIndexedFiles();
 
     return () => {
       mounted = false;
@@ -303,24 +398,30 @@ const RepositoryWorkspace = () => {
 
   useEffect(() => {
     if (!debouncedQuery || !repositoryId) {
-      setSymbolResults([]);
       return;
     }
 
     let mounted = true;
 
-    getSymbols(repositoryId, debouncedQuery)
-      .then((data) => {
+    const searchSymbols = async () => {
+      try {
+        const data = await getSymbols(repositoryId, debouncedQuery);
         if (mounted) setSymbolResults(data.symbols || []);
-      })
-      .catch(() => {
+      } catch {
         if (mounted) setSymbolResults([]);
-      });
+      }
+    };
+
+    searchSymbols();
 
     return () => {
       mounted = false;
     };
   }, [debouncedQuery, repositoryId]);
+
+  // Empty queries hide stored results without clearing them via an effect.
+  const visibleSymbols =
+    debouncedQuery && repositoryId ? symbolResults : [];
 
   const handleFileSelect = async (file) => {
     if (!repositoryUrl || !file?.path) {
@@ -871,7 +972,7 @@ const RepositoryWorkspace = () => {
                         </span>
 
                         <span className="text-slate-500">
-                          {language.count} files · {language.percentage}%
+                          {language.count} files Â· {language.percentage}%
                         </span>
                       </div>
 
@@ -932,7 +1033,7 @@ const RepositoryWorkspace = () => {
                 </h2>
 
                 <p className="mt-1 text-xs text-slate-500">
-                  {loadingTree
+                  {treeLoading
                     ? "Loading repository file tree…"
                     : `${files.length.toLocaleString()} files · Select a file to inspect its source code.`}
                 </p>
@@ -947,17 +1048,17 @@ const RepositoryWorkspace = () => {
 
                 <button
                   onClick={loadRepositoryTree}
-                  disabled={loadingTree}
+                  disabled={treeLoading}
                   className="rounded-lg border border-slate-200 px-3 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-60"
                 >
-                  {loadingTree ? "Loading…" : "Refresh tree"}
+                  {treeLoading ? "Loading…" : "Refresh tree"}
                 </button>
               </div>
             </div>
 
-            {treeError ? (
+            {treeLoadError ? (
               <div className="border-b border-red-200 bg-red-50 p-4">
-                <p className="text-sm text-red-700">{treeError}</p>
+                <p className="text-sm text-red-700">{treeLoadError}</p>
 
                 <button
                   onClick={loadRepositoryTree}
@@ -1009,7 +1110,7 @@ const RepositoryWorkspace = () => {
                           onChange={(event) =>
                             setSymbolQuery(event.target.value)
                           }
-                          placeholder="Search symbols…"
+                          placeholder="Search symbolsâ€¦"
                           className="w-full rounded-lg border border-slate-200 bg-white py-1.5 pl-8 pr-3 text-xs text-slate-800 placeholder:text-slate-400 focus:border-purple-400 focus:outline-none"
                         />
                       </div>
@@ -1039,7 +1140,7 @@ const RepositoryWorkspace = () => {
                         ))}
                       </select>
 
-                      {loadingIndexed ? (
+                      {indexedLoading ? (
                         <div className="flex items-center gap-2 rounded-xl bg-slate-50 p-4 text-sm text-slate-500">
                           <Loader2
                             size={16}
@@ -1052,9 +1153,9 @@ const RepositoryWorkspace = () => {
                           {indexedListError}
                         </div>
                       ) : debouncedQuery ? (
-                        symbolResults.length ? (
+                        visibleSymbols.length ? (
                           <div className="space-y-1">
-                            {symbolResults.map((symbol) => (
+                            {visibleSymbols.map((symbol) => (
                               <button
                                 key={`${symbol.path}-${symbol.name}-${symbol.line_start}`}
                                 onClick={() =>
@@ -1082,7 +1183,7 @@ const RepositoryWorkspace = () => {
                           </div>
                         ) : (
                           <div className="rounded-xl bg-slate-50 p-3 text-xs text-slate-500">
-                            No symbols matched “{debouncedQuery}”.
+                            No symbols matched â€œ{debouncedQuery}â€.
                           </div>
                         )
                       ) : indexedFiles.length ? (
@@ -1132,12 +1233,12 @@ const RepositoryWorkspace = () => {
                       ) : (
                         <div className="rounded-xl bg-slate-50 p-3 text-xs text-slate-500">
                           {repositoryId
-                            ? "No indexed files yet — wait for indexing to finish."
+                            ? "No indexed files yet â€” wait for indexing to finish."
                             : "Index this repository from the Overview tab first."}
                         </div>
                       )}
                     </div>
-                  ) : loadingTree ? (
+                  ) : treeLoading ? (
                     <div className="flex items-center gap-2 rounded-xl bg-slate-50 p-4 text-sm text-slate-500">
                       <Loader2
                         size={17}

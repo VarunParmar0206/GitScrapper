@@ -1,4 +1,4 @@
-import { useState } from "react";
+﻿import { useState } from "react";
 import { Link, useNavigate } from "react-router-dom";
 import {
   Mail,
@@ -15,7 +15,25 @@ import {
   X,
 } from "lucide-react";
 
-import { useAuth } from "../../context/AuthContext";
+import { useAuth } from "../../context/auth-context";
+
+/* ================= PASSWORD CHECK COMPONENT ================= */
+
+const PasswordCheck = ({ valid, children }) => (
+  <div
+    className={`flex items-center gap-1.5 text-[11px] ${
+      valid ? "text-emerald-600" : "text-slate-400"
+    }`}
+  >
+    {valid ? (
+      <Check size={13} strokeWidth={2.5} />
+    ) : (
+      <X size={13} />
+    )}
+
+    <span>{children}</span>
+  </div>
+);
 
 const Register = () => {
   const navigate = useNavigate();
@@ -108,22 +126,6 @@ const Register = () => {
   };
 
   /* ================= PASSWORD CHECK COMPONENT ================= */
-
-  const PasswordCheck = ({ valid, children }) => (
-    <div
-      className={`flex items-center gap-1.5 text-[11px] ${
-        valid ? "text-emerald-600" : "text-slate-400"
-      }`}
-    >
-      {valid ? (
-        <Check size={13} strokeWidth={2.5} />
-      ) : (
-        <X size={13} />
-      )}
-
-      <span>{children}</span>
-    </div>
-  );
 
   return (
     <div className="h-screen overflow-hidden bg-white flex">

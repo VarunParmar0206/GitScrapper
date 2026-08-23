@@ -1,14 +1,7 @@
-import {
-  createContext,
-  useContext,
-  useEffect,
-  useMemo,
-  useState,
-} from "react";
+﻿import { useCallback, useEffect, useMemo, useState } from "react";
 
 import api from "../services/api";
-
-const AuthContext = createContext(null);
+import AuthContext from "./auth-context";
 
 const readStoredUser = () => {
   try {
@@ -21,7 +14,7 @@ const readStoredUser = () => {
   }
 };
 
-export const getUserInitials = (name = "") => {
+const getUserInitials = (name = "") => {
   const words = name
     .trim()
     .split(/\s+/)
@@ -39,9 +32,13 @@ export const getUserInitials = (name = "") => {
 
 export const AuthProvider = ({ children }) => {
   const [user, setUser] = useState(readStoredUser);
-  const [loading, setLoading] = useState(true);
+  // A stored token means a session check is in progress; without one the
+  // user is immediately unauthenticated (no effect needed to discover it).
+  const [loading, setLoading] = useState(() =>
+    Boolean(localStorage.getItem("access_token"))
+  );
 
-  const persistUser = (nextUser) => {
+  const persistUser = useCallback((nextUser) => {
     if (!nextUser) {
       localStorage.removeItem("user");
       setUser(null);
@@ -50,23 +47,26 @@ export const AuthProvider = ({ children }) => {
 
     localStorage.setItem("user", JSON.stringify(nextUser));
     setUser(nextUser);
-  };
+  }, []);
 
-  const login = async (email, password) => {
-    const response = await api.post("/auth/login", {
-      email,
-      password,
-    });
+  const login = useCallback(
+    async (email, password) => {
+      const response = await api.post("/auth/login", {
+        email,
+        password,
+      });
 
-    const { access_token, user: authenticatedUser } = response.data;
+      const { access_token, user: authenticatedUser } = response.data;
 
-    localStorage.setItem("access_token", access_token);
-    persistUser(authenticatedUser);
+      localStorage.setItem("access_token", access_token);
+      persistUser(authenticatedUser);
 
-    return response.data;
-  };
+      return response.data;
+    },
+    [persistUser]
+  );
 
-  const register = async (name, email, password) => {
+  const register = useCallback(async (name, email, password) => {
     const response = await api.post("/auth/register", {
       name,
       email,
@@ -74,19 +74,20 @@ export const AuthProvider = ({ children }) => {
     });
 
     return response.data;
-  };
+  }, []);
 
-  const logout = () => {
+  const logout = useCallback(() => {
     localStorage.removeItem("access_token");
     localStorage.removeItem("user");
     setUser(null);
-  };
+  }, []);
 
-  const loadCurrentUser = async () => {
+  const loadCurrentUser = useCallback(async () => {
     const token = localStorage.getItem("access_token");
 
+    // Without a token there is nothing to verify; `loading` is already
+    // false via its lazy initializer.
     if (!token) {
-      setLoading(false);
       return;
     }
 
@@ -99,11 +100,18 @@ export const AuthProvider = ({ children }) => {
     } finally {
       setLoading(false);
     }
-  };
+  }, [logout, persistUser]);
 
   useEffect(() => {
-    loadCurrentUser();
-  }, []);
+    // Inline async wrapper: every setState inside loadCurrentUser runs
+    // after its awaited request, keeping the effect body free of
+    // synchronous state updates.
+    const verifySession = async () => {
+      await loadCurrentUser();
+    };
+
+    verifySession();
+  }, [loadCurrentUser]);
 
   const value = useMemo(
     () => ({
@@ -116,7 +124,7 @@ export const AuthProvider = ({ children }) => {
       userInitials: getUserInitials(user?.name || ""),
       userPlan: user?.plan || "Free Plan",
     }),
-    [user, loading]
+    [user, loading, login, register, logout, loadCurrentUser]
   );
 
   return (
@@ -125,5 +133,3 @@ export const AuthProvider = ({ children }) => {
     </AuthContext.Provider>
   );
 };
-
-export const useAuth = () => useContext(AuthContext);

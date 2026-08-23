@@ -1,14 +1,8 @@
-import {
-  createContext,
-  useCallback,
-  useContext,
-  useMemo,
-  useState,
-} from "react";
+﻿import { useCallback, useMemo, useState } from "react";
+
+import RepositoryContext from "./repository-context";
 
 const STORAGE_KEY = "gitscrapper_repository";
-
-const RepositoryContext = createContext(null);
 
 const readStoredRepository = () => {
   try {
@@ -72,5 +66,3 @@ export const RepositoryProvider = ({ children }) => {
     </RepositoryContext.Provider>
   );
 };
-
-export const useRepository = () => useContext(RepositoryContext);

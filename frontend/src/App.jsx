@@ -1,7 +1,8 @@
-import { BrowserRouter, Navigate, Route, Routes } from "react-router-dom";
+﻿import { BrowserRouter, Navigate, Route, Routes } from "react-router-dom";
 
 import { AuthProvider } from "./context/AuthContext";
-import { RepositoryProvider, useRepository } from "./context/RepositoryContext";
+import { RepositoryProvider } from "./context/RepositoryContext";
+import { useRepository } from "./context/repository-context";
 
 import ProtectedRoute from "./components/ProtectedRoute";
 

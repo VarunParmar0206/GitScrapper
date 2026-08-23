@@ -11,6 +11,9 @@ import { getIndexStatus, reindexRepository } from "../../services/repositoryServ
 const TERMINAL_STATUSES = new Set(["ready", "failed", "not_started"]);
 const POLL_INTERVAL = 2000;
 
+const indexErrorMessage = (err) =>
+  err?.response?.data?.detail || "Could not load index status.";
+
 const IndexProgressBar = ({ repositoryId, onReady, compact = false }) => {
   const [index, setIndex] = useState(null);
   const [error, setError] = useState("");
@@ -18,37 +21,58 @@ const IndexProgressBar = ({ repositoryId, onReady, compact = false }) => {
   const timerRef = useRef(null);
   const mountedRef = useRef(true);
 
-  const fetchStatus = useCallback(async () => {
-    if (!repositoryId) return;
+  // Pure data access (no setState): safe to call from any wrapper.
+  const requestIndexStatus = useCallback(async () => {
+    const data = await getIndexStatus(repositoryId);
+    return data.index || { status: "unknown" };
+  }, [repositoryId]);
+
+  // Thin setState wrapper shared by the polling timer and re-index handler.
+  const refreshStatus = useCallback(async () => {
     try {
-      const data = await getIndexStatus(repositoryId);
+      const nextIndex = await requestIndexStatus();
       if (!mountedRef.current) return;
-      setIndex(data.index || { status: "unknown" });
+      setIndex(nextIndex);
       setError("");
     } catch (err) {
       if (!mountedRef.current) return;
-      setError(
-        err.response?.data?.detail || "Could not load index status."
-      );
+      setError(indexErrorMessage(err));
     }
-  }, [repositoryId]);
+  }, [requestIndexStatus]);
 
   useEffect(() => {
+    if (!repositoryId) return;
+
     mountedRef.current = true;
-    fetchStatus();
+
+    // Initial status load. Every setState happens after the awaited
+    // request, so the effect body never sets state synchronously.
+    const loadInitialStatus = async () => {
+      try {
+        const nextIndex = await requestIndexStatus();
+        if (!mountedRef.current) return;
+        setIndex(nextIndex);
+        setError("");
+      } catch (err) {
+        if (!mountedRef.current) return;
+        setError(indexErrorMessage(err));
+      }
+    };
+
+    loadInitialStatus();
 
     return () => {
       mountedRef.current = false;
       if (timerRef.current) clearTimeout(timerRef.current);
     };
-  }, [fetchStatus]);
+  }, [repositoryId, requestIndexStatus]);
 
   useEffect(() => {
     const status = index?.status;
     if (timerRef.current) clearTimeout(timerRef.current);
 
     if (status && !TERMINAL_STATUSES.has(status)) {
-      timerRef.current = setTimeout(fetchStatus, POLL_INTERVAL);
+      timerRef.current = setTimeout(refreshStatus, POLL_INTERVAL);
     }
 
     if (status === "ready" && onReady) {
@@ -58,13 +82,13 @@ const IndexProgressBar = ({ repositoryId, onReady, compact = false }) => {
     return () => {
       if (timerRef.current) clearTimeout(timerRef.current);
     };
-  }, [index, fetchStatus, onReady]);
+  }, [index, refreshStatus, onReady]);
 
   const handleReindex = async () => {
     setReindexing(true);
     try {
       await reindexRepository(repositoryId, true);
-      await fetchStatus();
+      await refreshStatus();
     } catch (err) {
       setError(err.response?.data?.detail || "Re-index failed to start.");
     } finally {

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+﻿import { useMemo, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import {
   ArrowRight,
@@ -22,8 +22,8 @@ import {
   X,
 } from "lucide-react";
 
-import { useAuth } from "../context/AuthContext";
-import { useRepository } from "../context/RepositoryContext";
+import { useAuth } from "../context/auth-context";
+import { useRepository } from "../context/repository-context";
 import {
   analyzeRepository,
   getRepositoryTree,
@@ -214,10 +214,6 @@ const Dashboard = () => {
   const [recentRepositories, setRecentRepositories] = useState(
     readRecentRepositories
   );
-
-  useEffect(() => {
-    setRecentRepositories(readRecentRepositories());
-  }, []);
 
   const displayName = user?.name?.trim() || "Developer";
   const firstName = displayName.split(/\s+/)[0] || "Developer";
@@ -558,7 +554,7 @@ const Dashboard = () => {
           <div className="mb-7">
             <h1 className="text-3xl font-bold tracking-tight text-slate-950 sm:text-4xl">
               Welcome back, {firstName}!{" "}
-              <span className="inline-block">👋</span>
+              <span className="inline-block">ðŸ‘‹</span>
             </h1>
 
             <p className="mt-2 text-sm text-slate-500 sm:text-base">
@@ -673,9 +669,9 @@ const Dashboard = () => {
                   </h3>
 
                   <p className="mt-1 text-xs text-slate-500">
-                    {repository.language || "Language not detected"} ·{" "}
-                    {Number(repository.stars || 0).toLocaleString()} stars ·{" "}
-                    {Number(repository.forks || 0).toLocaleString()} forks ·{" "}
+                    {repository.language || "Language not detected"} Â·{" "}
+                    {Number(repository.stars || 0).toLocaleString()} stars Â·{" "}
+                    {Number(repository.forks || 0).toLocaleString()} forks Â·{" "}
                     {files.length.toLocaleString()} files
                   </p>
                 </div>
@@ -778,12 +774,12 @@ const Dashboard = () => {
                           <span>
                             {repo.language || "Unknown language"}
                           </span>
-                          <span>•</span>
+                          <span>â€¢</span>
                           <span>
                             {Number(repo.fileCount || 0).toLocaleString()}{" "}
                             files
                           </span>
-                          <span>•</span>
+                          <span>â€¢</span>
                           <span>
                             {formatRelativeTime(repo.openedAt)}
                           </span>

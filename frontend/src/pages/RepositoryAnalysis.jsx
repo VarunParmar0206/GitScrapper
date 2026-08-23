@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   ArrowLeft,
@@ -22,6 +22,14 @@ import {
 } from "../services/repositoryService";
 
 const POLL_INTERVAL = 1500;
+
+const isTerminalStatus = (status) => {
+  return [
+    "completed",
+    "completed_with_errors",
+    "failed",
+  ].includes(status);
+};
 
 const Section = ({ icon: Icon, title, subtitle, children }) => (
   <section className="rounded-2xl border border-slate-200 bg-white p-6 shadow-sm">
@@ -259,13 +267,34 @@ const UnitCard = ({ unit }) => {
 };
 
 const RepositoryAnalysis = () => {
+  // Session bootstrap state is derived once from sessionStorage so the
+  // mount effect never needs synchronous setState calls for the
+  // missing-URL / recently-started branches.
   const [job, setJob] = useState(null);
   const [units, setUnits] = useState([]);
   const [analysis, setAnalysis] = useState(null);
   const [statistics, setStatistics] = useState(null);
-  const [repoUrl, setRepoUrl] = useState("");
-  const [error, setError] = useState("");
-  const [starting, setStarting] = useState(true);
+  const [repoUrl] = useState(
+    () => sessionStorage.getItem("gitScrapperRepoUrl") || ""
+  );
+  const [error, setError] = useState(() =>
+    sessionStorage.getItem("gitScrapperRepoUrl")
+      ? ""
+      : "Repository information was not found."
+  );
+  const [starting, setStarting] = useState(() => {
+    const stored = sessionStorage.getItem("gitScrapperRepoUrl");
+    if (!stored) {
+      return false;
+    }
+
+    // A start attempt recorded within the last 15s means another tab or a
+    // remount already kicked this analysis off — do not treat it as loading.
+    const existingLock = Number(
+      sessionStorage.getItem(`gitScrapperAnalysisStart:${stored}`) || 0
+    );
+    return !(existingLock && Date.now() - existingLock < 15_000);
+  });
 
   const pollRef = useRef(null);
   const isPollingRef = useRef(false);
@@ -278,7 +307,7 @@ const RepositoryAnalysis = () => {
     );
   }, [repoUrl]);
 
-  const applyJob = (payload) => {
+  const applyJob = useCallback((payload) => {
     if (!isMountedRef.current) {
       return;
     }
@@ -291,26 +320,19 @@ const RepositoryAnalysis = () => {
     // (legacy contract) or at the payload top level.
     setAnalysis(nextJob?.analysis || payload?.analysis || null);
     setStatistics(nextJob?.statistics || payload?.statistics || null);
-  };
+  }, []);
 
-  const stopPolling = () => {
+  const stopPolling = useCallback(() => {
     if (pollRef.current) {
       clearInterval(pollRef.current);
       pollRef.current = null;
     }
 
     isPollingRef.current = false;
-  };
+  }, []);
 
-  const isTerminalStatus = (status) => {
-    return [
-      "completed",
-      "completed_with_errors",
-      "failed",
-    ].includes(status);
-  };
-
-  const pollJob = async (jobId) => {
+  const pollJob = useCallback(
+    async (jobId) => {
     if (!jobId || isPollingRef.current) {
       return;
     }
@@ -356,9 +378,12 @@ const RepositoryAnalysis = () => {
     } finally {
       isPollingRef.current = false;
     }
-  };
+    },
+    [applyJob, stopPolling]
+  );
 
-  const start = async (url, { force = false } = {}) => {
+  const start = useCallback(
+    async (url, { force = false } = {}) => {
     if (!url) {
       setError("Repository URL is missing.");
       setStarting(false);
@@ -420,26 +445,27 @@ const RepositoryAnalysis = () => {
         setStarting(false);
       }
     }
-  };
+    },
+    [applyJob, pollJob, stopPolling]
+  );
 
   useEffect(() => {
     isMountedRef.current = true;
+
+    const detach = () => {
+      isMountedRef.current = false;
+      stopPolling();
+    };
 
     const storedRepoUrl = sessionStorage.getItem(
       "gitScrapperRepoUrl"
     );
 
+    // Missing-URL and recently-started cases are handled by the lazy state
+    // initializers above; the effect only detaches in those branches.
     if (!storedRepoUrl) {
-      setError("Repository information was not found.");
-      setStarting(false);
-
-      return () => {
-        isMountedRef.current = false;
-        stopPolling();
-      };
+      return detach;
     }
-
-    setRepoUrl(storedRepoUrl);
 
     const lockKey = `gitScrapperAnalysisStart:${storedRepoUrl}`;
     const existingLock = Number(
@@ -448,25 +474,64 @@ const RepositoryAnalysis = () => {
     const now = Date.now();
 
     if (existingLock && now - existingLock < 15_000) {
-      setStarting(false);
-
-      return () => {
-        isMountedRef.current = false;
-        stopPolling();
-      };
+      return detach;
     }
 
     sessionStorage.setItem(lockKey, String(now));
 
-    start(storedRepoUrl).finally(() => {
-      sessionStorage.removeItem(lockKey);
-    });
+    // Inline async boot: every setState runs after the awaited network
+    // calls, so the effect body never updates state synchronously.
+    const boot = async () => {
+      try {
+        const payload = await startRepositoryAIAnalysis(storedRepoUrl);
 
-    return () => {
-      isMountedRef.current = false;
-      stopPolling();
+        applyJob(payload);
+
+        const jobId = payload?.job?.job_id;
+
+        if (!jobId) {
+          throw new Error(
+            "The backend did not return an analysis job ID."
+          );
+        }
+
+        await pollJob(jobId);
+
+        if (
+          isMountedRef.current &&
+          !pollRef.current &&
+          !isTerminalStatus(payload?.job?.status)
+        ) {
+          pollRef.current = setInterval(() => {
+            pollJob(jobId);
+          }, POLL_INTERVAL);
+        }
+      } catch (bootError) {
+        console.error(
+          "Repository analysis start failed:",
+          bootError
+        );
+
+        setError(
+          bootError?.response?.data?.detail ||
+            bootError?.message ||
+            "Failed to start repository analysis."
+        );
+
+        stopPolling();
+      } finally {
+        sessionStorage.removeItem(lockKey);
+
+        if (isMountedRef.current) {
+          setStarting(false);
+        }
+      }
     };
-  }, []);
+
+    boot();
+
+    return detach;
+  }, [applyJob, pollJob, stopPolling]);
 
   const handleBack = () => {
     stopPolling();

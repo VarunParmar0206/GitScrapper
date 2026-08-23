@@ -1,4 +1,4 @@
-import { useMemo } from "react";
+﻿import { useMemo } from "react";
 import { useLocation, useNavigate } from "react-router-dom";
 import {
     LayoutDashboard,
@@ -13,7 +13,7 @@ import {
     ArrowLeft,
 } from "lucide-react";
 
-import { useAuth } from "../context/AuthContext";
+import { useAuth } from "../context/auth-context";
 
 const AnalysisDetails = () => {
     const location = useLocation();
@@ -22,7 +22,10 @@ const AnalysisDetails = () => {
     const { user, userInitials, userPlan } = useAuth();
 
     const { repository, file, code, analysis } = location.state || {};
-    const data = analysis?.analysis || analysis || {};
+    const data = useMemo(
+      () => analysis?.analysis || analysis || {},
+      [analysis]
+    );
 
     const issueGroups = useMemo(() => {
         const groups = data?.bugs_and_issues || {};
