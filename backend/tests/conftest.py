@@ -26,22 +26,28 @@ from app.core.rate_limit import (  # noqa: E402
     ai_analysis_start_limiter,
     ai_analyze_limiter,
     expensive_ip_limiter,
+    login_ip_limiter,
+    login_limiter,
+    register_limiter,
     repo_analyze_limiter,
     repo_chat_limiter,
 )
 
-ALL_EXPENSIVE_LIMITERS = (
+ALL_RATE_LIMITERS = (
     ai_analyze_limiter,
     repo_analyze_limiter,
     ai_analysis_start_limiter,
     repo_chat_limiter,
     expensive_ip_limiter,
+    login_limiter,
+    login_ip_limiter,
+    register_limiter,
 )
 
 
 def clear_all_limiters() -> None:
     """Reset every limiter's state so tests never see each other's hits."""
-    for limiter in ALL_EXPENSIVE_LIMITERS:
+    for limiter in ALL_RATE_LIMITERS:
         limiter.clear()
 
 

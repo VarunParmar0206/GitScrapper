@@ -67,6 +67,14 @@ class RateLimiter:
 login_limiter = RateLimiter(max_requests=10, window_seconds=300)
 register_limiter = RateLimiter(max_requests=20, window_seconds=3600)
 
+# Second login dimension keyed by client IP only: caps credential stuffing
+# that rotates email/account identifiers from one address. The ceiling is
+# several times the per-account limit so shared-NAT users stay unaffected.
+login_ip_limiter = RateLimiter(
+    max_requests=settings.rate_limit_login_ip_per_5min,
+    window_seconds=300,
+)
+
 # Expensive-endpoint limiters. Limits come from settings so deployments can
 # tune them without code changes; windows are hourly by design because these
 # endpoints burn GitHub/Groq quotas and background workers.

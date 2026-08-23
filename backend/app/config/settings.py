@@ -90,6 +90,13 @@ class Settings:
         # Shared per-IP ceiling across all expensive endpoints (second
         # dimension against multi-account abuse from one address).
         self.rate_limit_ip_per_hour = _int("RATE_LIMIT_IP_PER_HOUR", "180")
+        # Pure-IP login ceiling (5-minute window): caps credential stuffing
+        # that rotates email/account identifiers from a single address.
+        # Deliberately several times the per-account login limit so normal
+        # users behind shared NAT are never affected.
+        self.rate_limit_login_ip_per_5min = _int(
+            "RATE_LIMIT_LOGIN_IP_PER_5MIN", "60"
+        )
 
         # Comma-separated browser origins allowed by CORS.
         self.cors_origins = [
@@ -137,6 +144,7 @@ class Settings:
             "RATE_LIMIT_AI_ANALYSIS_START_PER_HOUR": self.rate_limit_ai_analysis_start_per_hour,
             "RATE_LIMIT_REPO_ASK_PER_HOUR": self.rate_limit_repo_ask_per_hour,
             "RATE_LIMIT_IP_PER_HOUR": self.rate_limit_ip_per_hour,
+            "RATE_LIMIT_LOGIN_IP_PER_5MIN": self.rate_limit_login_ip_per_5min,
         }
         for name, value in rate_limit_values.items():
             if value <= 0:

@@ -2,7 +2,11 @@ from fastapi import APIRouter, HTTPException, Request, status, Depends
 
 from pymongo.errors import DuplicateKeyError
 
-from app.core.rate_limit import login_limiter, register_limiter
+from app.core.rate_limit import (
+    login_ip_limiter,
+    login_limiter,
+    register_limiter,
+)
 from app.database.mongodb import users_collection
 
 from app.models.user import create_user_document
@@ -71,6 +75,10 @@ async def login(data: LoginRequest, request: Request):
     # Rate limit per IP+email BEFORE any DB/password work so brute force
     # attempts are cheap to reject.
     login_limiter.check(_client_key(request, data.email))
+
+    # Pure-IP dimension: without it, rotating email identifiers from one
+    # address would give the attacker a fresh per-account budget every time.
+    login_ip_limiter.check(_client_key(request))
 
     # Find user
     user = await users_collection.find_one(
