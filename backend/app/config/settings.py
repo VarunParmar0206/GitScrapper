@@ -44,6 +44,21 @@ def _float(name: str, default: str) -> float:
         raise ConfigurationError(f"{name} must be a number.") from error
 
 
+def _optional_bool(name: str) -> bool | None:
+    """Read an optional boolean env var. None means 'not configured'."""
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return None
+    cleaned = raw.strip().lower()
+    if cleaned in {"1", "true", "yes", "on"}:
+        return True
+    if cleaned in {"0", "false", "no", "off"}:
+        return False
+    raise ConfigurationError(
+        f"{name} must be a boolean (true/false)."
+    )
+
+
 class Settings:
     def __init__(self) -> None:
         # Local development falls back to standard localhost MongoDB;
@@ -109,6 +124,17 @@ class Settings:
 
         self.environment = os.getenv("ENVIRONMENT", "development")
 
+        # Auth-cookie Secure flag. COOKIE_SECURE forces an explicit value;
+        # unset means: Secure ON in production, OFF for plain-http local
+        # development. Production additionally rejects a disabled flag in
+        # validate() so auth cookies can never ship insecure there.
+        cookie_secure_override = _optional_bool("COOKIE_SECURE")
+        self.cookie_secure = (
+            cookie_secure_override
+            if cookie_secure_override is not None
+            else self.environment == "production"
+        )
+
     def validate(self) -> None:
         """Fail fast on configuration that would break security or core flows."""
         errors: list[str] = []
@@ -137,6 +163,12 @@ class Settings:
 
         if self.access_token_expire_minutes <= 0:
             errors.append("ACCESS_TOKEN_EXPIRE_MINUTES must be positive.")
+
+        if self.environment == "production" and not self.cookie_secure:
+            errors.append(
+                "COOKIE_SECURE must not be disabled in production "
+                "(authentication cookies require the Secure attribute)."
+            )
 
         rate_limit_values = {
             "RATE_LIMIT_AI_ANALYZE_PER_HOUR": self.rate_limit_ai_analyze_per_hour,

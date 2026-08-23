@@ -628,8 +628,11 @@ async def _execute_intelligence_job(
         # Machine-readable diagnostics for this run (persisted + API-visible).
         quality = pipeline_result.get("quality") or {}
         analysis_counts = quality.get("files") or {}
+        # The revision lives on the job document, not in this function's
+        # scope — referencing the bare name here was a NameError that
+        # failed otherwise-successful jobs.
         diagnostics = {
-            "source_revision": source_revision,
+            "source_revision": (job_doc or {}).get("source_revision") or {},
             "index": {
                 "status": index_result.get("index_status")
                 or quality.get("index_status"),

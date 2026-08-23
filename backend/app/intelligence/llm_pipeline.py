@@ -34,6 +34,7 @@ from app.core.logging import get_logger
 from app.database.mongodb import (
     repositories_collection,
     repository_analyses_collection,
+    repository_chunks_collection,
     repository_files_collection,
     repository_modules_collection,
     repository_summaries_collection,
@@ -44,6 +45,7 @@ from app.intelligence.validation import run_full_validation
 from app.services.cache_manager import (
     compute_aggregate_hash,
     get_cached_summary,
+    invalidate_summaries,
     set_cached_summary,
 )
 
@@ -184,11 +186,19 @@ async def run_intelligence_pipeline(
     # Force re-analysis: cached AI interpretation stages are invalidated so
     # the LLM genuinely re-runs. The INDEX is untouched — re-downloading a
     # repository is not what "re-analyze" means.
+    #
+    # `overview` MUST be bound on BOTH paths before the cache-miss check
+    # below (this was an UnboundLocalError on the normal path). Same shape
+    # as the synthesis stage: cache read only when NOT forcing.
+    overview = None
     if force_refresh:
         await invalidate_summaries(repository_id, level="repository")
         await invalidate_summaries(repository_id, level="architecture")
+    else:
+        overview = await get_cached_summary(
+            repository_id, "repository", "/", repo_level_hash
+        )
 
-        overview = await get_cached_summary(repository_id, "repository", "/", repo_level_hash)
     if not isinstance(overview, dict):
         top_files_rows = [
             f"{item.get('role', 'source')} | {item['path']} | score={round(item.get('importance_score') or 0, 2)}"

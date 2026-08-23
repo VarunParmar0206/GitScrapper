@@ -635,10 +635,15 @@ async def run_repository_index(
             )
 
         # FAILURE-SAFE REPLACEMENT: only files with a VALID new parse may
-        # have their old children deleted. A file whose fetch or parse
-        # failed this run keeps its previous (slightly stale but valid)
-        # chunks/symbols/edges — destructive loss is worse than staleness.
-        replaceable_paths = partition_replaceable_paths(run_outcomes)
+        # have their old children deleted — and ONLY files actually
+        # re-processed in THIS run qualify. Unchanged files (whose outcomes
+        # are seeded from stored state) keep their existing chunks/symbols/
+        # edges: this run does not re-create them, so deleting them would
+        # silently empty the index while coverage still reported 100%.
+        replaceable_paths = partition_replaceable_paths(
+            run_outcomes,
+            processed_paths=frozenset(parsed_results),
+        )
         for batch in _chunks_of(replaceable_paths, BULK_BATCH):
             path_filter = {"repository_id": repository_id, "path": {"$in": batch}}
             await repository_chunks_collection.delete_many(path_filter)
@@ -1004,17 +1009,25 @@ async def get_index_statistics(repository_id: ObjectId) -> dict[str, Any]:
     }
 
 
-def partition_replaceable_paths(run_outcomes: dict[str, str]) -> list[str]:
+def partition_replaceable_paths(
+    run_outcomes: dict[str, str],
+    processed_paths: frozenset[str] | set[str],
+) -> list[str]:
     """Paths whose previously indexed children may be replaced.
 
-    Only a VALID fresh parse authorizes deleting old chunks/symbols/edges.
-    Failed/skipped files retain their previous (stale-but-valid) artifacts.
-    Pure function so the failure-safety contract is unit-testable.
+    Two conditions must BOTH hold for deletion to be safe:
+    - the file was actually RE-PROCESSED in this run (`processed_paths` —
+      unchanged files are absent because nothing will re-insert their
+      artifacts), and
+    - this run produced a VALID outcome for it ("parsed" or "empty").
+
+    Failed/skipped/unchanged files retain their previous (stale-but-valid)
+    artifacts. Pure function so the failure-safety contract is unit-testable.
     """
     return [
         path
-        for path, outcome in run_outcomes.items()
-        if outcome in {"parsed", "empty"}
+        for path in processed_paths
+        if run_outcomes.get(path, "") in {"parsed", "empty"}
     ]
 
 

@@ -1,4 +1,4 @@
-from fastapi import APIRouter, HTTPException, Request, status, Depends
+from fastapi import APIRouter, HTTPException, Request, Response, status, Depends
 
 from pymongo.errors import DuplicateKeyError
 
@@ -6,6 +6,10 @@ from app.core.rate_limit import (
     login_ip_limiter,
     login_limiter,
     register_limiter,
+)
+from app.core.security_cookies import (
+    clear_access_token_cookie,
+    set_access_token_cookie,
 )
 from app.database.mongodb import users_collection
 
@@ -70,7 +74,7 @@ async def register(data: RegisterRequest, request: Request):
     }
 
 @router.post("/login")
-async def login(data: LoginRequest, request: Request):
+async def login(data: LoginRequest, request: Request, response: Response):
 
     # Rate limit per IP+email BEFORE any DB/password work so brute force
     # attempts are cheap to reject.
@@ -110,6 +114,12 @@ async def login(data: LoginRequest, request: Request):
         str(user["_id"])
     )
 
+    # PHASE A TRANSITION: the JWT is issued BOTH as the HttpOnly
+    # `gitscrapper_at` cookie (all flags centralized in security_cookies.py)
+    # and, temporarily, in this JSON body so the not-yet-migrated frontend
+    # keeps working. The body token is removed in Phase B.
+    set_access_token_cookie(response, access_token)
+
     return {
         "message": "Login successful",
 
@@ -142,4 +152,19 @@ async def get_me(
             }
         )
     }
+
+
+@router.post("/logout")
+async def logout(response: Response):
+    """Clear the access-token cookie.
+
+    Minimal Phase A capability: HttpOnly cookies cannot be deleted by
+    frontend JavaScript, so clearing them requires this endpoint. It is
+    idempotent and safe to call without a session.
+
+    This does NOT revoke the JWT server-side — the token remains valid
+    until it expires. Server-side revocation is Phase D.
+    """
+    clear_access_token_cookie(response)
+    return {"message": "Logged out"}
 

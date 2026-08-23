@@ -191,8 +191,11 @@ const RepositoryWorkspace = () => {
   // Derived loading/error signals (render-time): keep spinner and error
   // semantics identical to the previous effect-driven implementation
   // without any synchronous setState inside effects.
+  // `loadingTree` can only resolve through a fetch, which requires a
+  // repository URL; without one the error banner must take over instead
+  // of spinning forever.
   const treeLoading =
-    loadingTree ||
+    (loadingTree && Boolean(repositoryUrl)) ||
     Boolean(
       repository &&
         !initialFiles.length &&
@@ -334,6 +337,13 @@ const RepositoryWorkspace = () => {
         );
         // Terminal state: stops the derived spinner.
         setLoadedTreeUrl(repositoryUrl);
+      } finally {
+        // The boolean `loadingTree` state starts true when no files were
+        // passed in; it MUST be cleared here or the spinner shows forever
+        // even after a successful fetch.
+        if (mounted) {
+          setLoadingTree(false);
+        }
       }
     };
 

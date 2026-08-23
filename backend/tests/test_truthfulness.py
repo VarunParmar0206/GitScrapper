@@ -20,7 +20,8 @@ class TestFailureSafeReplacement:
             "unreachable.py": "fetch_failed",
             "asset.png": "skipped_binary",
         }
-        replaceable = set(partition_replaceable_paths(outcomes))
+        processed = frozenset(outcomes)
+        replaceable = set(partition_replaceable_paths(outcomes, processed))
         # Valid replacements + genuinely empty files may replace children.
         assert "changed_ok.py" in replaceable
         assert "empty_file.py" in replaceable
@@ -29,8 +30,33 @@ class TestFailureSafeReplacement:
         assert "unreachable.py" not in replaceable
         assert "asset.png" not in replaceable
 
+    def test_unchanged_files_never_lose_children(self):
+        """Regression: an incremental run seeds unchanged files with a
+        'parsed' outcome but never re-creates their artifacts. Deleting
+        their children emptied the index (0 chunks / 0 symbols) while
+        coverage still reported 100%."""
+        outcomes = {
+            "unchanged_a.py": "parsed",   # seeded from stored parse_status
+            "unchanged_b.js": "parsed",   # seeded from stored parse_status
+            "changed_ok.py": "parsed",    # genuinely re-parsed this run
+        }
+        processed = frozenset({"changed_ok.py"})
+        replaceable = set(partition_replaceable_paths(outcomes, processed))
+        assert replaceable == {"changed_ok.py"}
+
     def test_empty_ledger_replaces_nothing(self):
-        assert partition_replaceable_paths({}) == []
+        assert partition_replaceable_paths({}, frozenset()) == []
+
+    def test_processed_path_with_invalid_outcome_replaces_nothing(self):
+        outcomes = {"broken.py": "parse_failed"}
+        processed = frozenset({"broken.py"})
+        assert partition_replaceable_paths(outcomes, processed) == []
+
+    def test_unprocessed_valid_outcome_replaces_nothing(self):
+        # Outcome ledger says parsed, but the file was not processed this
+        # run — its children were not re-created, so they must survive.
+        outcomes = {"seeded_ok.py": "parsed"}
+        assert partition_replaceable_paths(outcomes, frozenset()) == []
 
 
 class TestAnalysisIdentity:
