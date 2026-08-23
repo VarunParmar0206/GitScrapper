@@ -113,11 +113,14 @@ class Settings:
             "RATE_LIMIT_LOGIN_IP_PER_5MIN", "60"
         )
 
-        # Comma-separated browser origins allowed by CORS.
+        # Comma-separated browser origins allowed by CORS. Both localhost
+        # spellings are listed because users may open the app through
+        # either; credentialed cookie requests need an exact origin match.
         self.cors_origins = [
             origin.strip()
             for origin in os.getenv(
-                "CORS_ORIGINS", "http://localhost:5173"
+                "CORS_ORIGINS",
+                "http://localhost:5173,http://127.0.0.1:5173",
             ).split(",")
             if origin.strip()
         ]

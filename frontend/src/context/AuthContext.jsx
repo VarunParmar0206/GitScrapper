@@ -3,17 +3,6 @@
 import api from "../services/api";
 import AuthContext from "./auth-context";
 
-const readStoredUser = () => {
-  try {
-    const storedUser = localStorage.getItem("user");
-
-    return storedUser ? JSON.parse(storedUser) : null;
-  } catch {
-    localStorage.removeItem("user");
-    return null;
-  }
-};
-
 const getUserInitials = (name = "") => {
   const words = name
     .trim()
@@ -31,40 +20,25 @@ const getUserInitials = (name = "") => {
 };
 
 export const AuthProvider = ({ children }) => {
-  const [user, setUser] = useState(readStoredUser);
-  // A stored token means a session check is in progress; without one the
-  // user is immediately unauthenticated (no effect needed to discover it).
-  const [loading, setLoading] = useState(() =>
-    Boolean(localStorage.getItem("access_token"))
-  );
+  // Session truth lives in the HttpOnly `gitscrapper_at` cookie, which is
+  // invisible to JavaScript. Nothing about the session can be known until
+  // /auth/me answers, so every mount starts in the verifying state.
+  const [user, setUser] = useState(null);
+  const [loading, setLoading] = useState(true);
 
-  const persistUser = useCallback((nextUser) => {
-    if (!nextUser) {
-      localStorage.removeItem("user");
-      setUser(null);
-      return;
-    }
+  // Login succeeds server-side when the response arrives: the backend has
+  // already set the HttpOnly session cookie. No token is (or may be)
+  // stored client-side.
+  const login = useCallback(async (email, password) => {
+    const response = await api.post("/auth/login", {
+      email,
+      password,
+    });
 
-    localStorage.setItem("user", JSON.stringify(nextUser));
-    setUser(nextUser);
+    setUser(response.data.user);
+
+    return response.data;
   }, []);
-
-  const login = useCallback(
-    async (email, password) => {
-      const response = await api.post("/auth/login", {
-        email,
-        password,
-      });
-
-      const { access_token, user: authenticatedUser } = response.data;
-
-      localStorage.setItem("access_token", access_token);
-      persistUser(authenticatedUser);
-
-      return response.data;
-    },
-    [persistUser]
-  );
 
   const register = useCallback(async (name, email, password) => {
     const response = await api.post("/auth/register", {
@@ -77,30 +51,29 @@ export const AuthProvider = ({ children }) => {
   }, []);
 
   const logout = useCallback(() => {
-    localStorage.removeItem("access_token");
-    localStorage.removeItem("user");
+    // Local state clears synchronously so navigation never races the
+    // network call. The server call clears the HttpOnly cookie (which JS
+    // cannot do itself); it is idempotent and safe when already logged
+    // out, and a failed request must not trap the user in a session.
     setUser(null);
+    api.post("/auth/logout").catch(() => {
+      // Intentionally swallowed — see above.
+    });
   }, []);
 
   const loadCurrentUser = useCallback(async () => {
-    const token = localStorage.getItem("access_token");
-
-    // Without a token there is nothing to verify; `loading` is already
-    // false via its lazy initializer.
-    if (!token) {
-      return;
-    }
-
     try {
       const response = await api.get("/auth/me");
-      persistUser(response.data);
-    } catch (error) {
-      console.error("Authentication check failed:", error);
-      logout();
+      setUser(response.data);
+    } catch {
+      // No valid session cookie (or expired): unauthenticated. The 401
+      // interceptor also handles global redirects; this only settles UI
+      // state for protected routes.
+      setUser(null);
     } finally {
       setLoading(false);
     }
-  }, [logout, persistUser]);
+  }, []);
 
   useEffect(() => {
     // Inline async wrapper: every setState inside loadCurrentUser runs
