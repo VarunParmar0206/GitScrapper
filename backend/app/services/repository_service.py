@@ -14,6 +14,32 @@ from app.intelligence.ingestion import parse_repo_url
 
 GITHUB_API_URL = "https://api.github.com"
 
+# Canonical detail for every "cannot see this repository" outcome. Private
+# and nonexistent repositories MUST be indistinguishable to callers.
+REPOSITORY_NOT_FOUND_DETAIL = "Repository not found."
+
+
+class RepositoryNotAccessible(Exception):
+    """Raised when a repository violates the public-only product rule.
+
+    GitScrapper analyzes PUBLIC GitHub repositories only; the shared server
+    token may be able to see private repositories, so privacy is rejected
+    with the same generic response as a nonexistent repository.
+    """
+
+
+def ensure_public_repository(metadata: dict) -> dict:
+    """Single choke point for the public-visibility authorization model.
+
+    Any code path that has just resolved repository metadata must pass it
+    through here BEFORE storing records, starting jobs, or returning data.
+    Private repositories raise RepositoryNotAccessible (mapped to the same
+    generic 404 as a nonexistent repository).
+    """
+    if isinstance(metadata, dict) and metadata.get("private"):
+        raise RepositoryNotAccessible(REPOSITORY_NOT_FOUND_DETAIL)
+    return metadata
+
 BINARY_EXTENSIONS = {
     ".png", ".jpg", ".jpeg", ".gif", ".bmp", ".webp", ".ico",
     ".tif", ".tiff", ".avif", ".heic",

@@ -34,6 +34,7 @@ from app.services.cache_manager import (
     compute_aggregate_hash,
     invalidate_summaries,
 )
+from app.services.repository_service import ensure_public_repository
 from app.intelligence.llm_pipeline import (
     persist_final_analysis,
     run_intelligence_pipeline,
@@ -350,6 +351,10 @@ async def start_repository_analysis_job(
 ) -> dict[str, Any]:
     repo = parse_repo_url(repo_url)
     metadata = await fetch_repository_metadata(repo)
+    # Public-only product gate: private repositories never create jobs or
+    # persistent GitScrapper records. Raises RepositoryNotAccessible, which
+    # routes map to the generic 404 shared with nonexistent repositories.
+    ensure_public_repository(metadata)
     github_id = metadata["id"]
 
     # Source identity is the ACTUAL Git tree SHA from the tree ingestion

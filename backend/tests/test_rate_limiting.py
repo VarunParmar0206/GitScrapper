@@ -33,32 +33,6 @@ USER_A = str(ObjectId())
 USER_B = str(ObjectId())
 
 
-class FakeRepoCollection:
-    def __init__(self, document=None):
-        self.document = document
-
-    async def find_one(self, query, *args, **kwargs):
-        doc = self.document
-        # Model ownership the way the real query does: a document is only
-        # visible when the queried user_id matches.
-        if doc is not None and "user_id" in query:
-            if query["user_id"] != doc.get("user_id"):
-                return None
-        return doc
-
-    async def find_one_and_update(self, query, update, **kwargs):
-        return self.document
-
-    async def insert_one(self, document):
-        class _Result:
-            inserted_id = ObjectId()
-
-        return _Result()
-
-    async def update_one(self, query, update):
-        return None
-
-
 def _authenticate(user_id, name="Rate User"):
     async def _current_user():
         return {"_id": ObjectId(user_id), "name": name, "email": "r@example.com"}
@@ -94,26 +68,26 @@ def stub_chat(monkeypatch):
 
 
 @pytest.fixture
-def owned_repo(monkeypatch):
-    """Repository registered to (and only visible to) USER_A."""
-    monkeypatch.setattr(
-        "app.routes.repositories.repositories_collection",
-        FakeRepoCollection({"_id": ObjectId(), "user_id": ObjectId(USER_A)}),
+def stub_analysis_job(monkeypatch):
+    from app.services.repository_service import (
+        REPOSITORY_NOT_FOUND_DETAIL,
+        RepositoryNotAccessible,
     )
 
-
-@pytest.fixture
-def stub_analysis_job(monkeypatch):
-    calls = {"count": 0}
+    state = {"count": 0, "private": False}
 
     async def fake_start(repo_url, user_id, force=False):
-        calls["count"] += 1
+        # Model the real starter's contract: private repos are rejected
+        # before any job/record is created.
+        if state["private"]:
+            raise RepositoryNotAccessible(REPOSITORY_NOT_FOUND_DETAIL)
+        state["count"] += 1
         return {"job": {"job_id": "job-x", "status": "queued"}, "units": []}
 
     monkeypatch.setattr(
         "app.routes.repositories.start_repository_analysis_job", fake_start
     )
-    return calls
+    return state
 
 
 class TestRetryAfterHeader:
@@ -201,7 +175,7 @@ class TestAiAnalyzeEndpointLimit:
 
 class TestAnalysisStartLimit:
     def test_job_starts_capped_and_background_work_not_bypassable(
-        self, api, owned_repo, stub_analysis_job, monkeypatch, clean_limiters
+        self, api, stub_analysis_job, monkeypatch, clean_limiters
     ):
         _authenticate(USER_A)
         monkeypatch.setattr(ai_analysis_start_limiter, "max_requests", 2)
@@ -222,13 +196,13 @@ class TestAnalysisStartLimit:
         # the HTTP endpoint cannot spawn extra jobs.
         assert stub_analysis_job["count"] == 2
 
-    def test_non_owner_rejected_before_rate_limit_budget_wasted_on_jobs(
-        self, api, owned_repo, stub_analysis_job, clean_limiters
+    def test_private_repo_rejection_never_consumes_job_budget(
+        self, api, stub_analysis_job, clean_limiters
     ):
-        """Non-owners never reach the job starter at all (404), regardless
-        of remaining rate-limit budget."""
-        other = str(ObjectId())
-        _authenticate(other)
+        """Private URLs are rejected by the starter (generic 404) and never
+        reach job creation — regardless of remaining rate-limit budget."""
+        _authenticate(USER_A)
+        stub_analysis_job["private"] = True
 
         response = api.post(
             "/api/repositories/analyze-ai/start",
@@ -236,6 +210,7 @@ class TestAnalysisStartLimit:
         )
 
         assert response.status_code == 404
+        assert response.json() == {"detail": "Repository not found."}
         assert stub_analysis_job["count"] == 0
 
 

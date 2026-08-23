@@ -16,6 +16,7 @@ from app.database.mongodb import (
     repositories_collection,
 )
 from app.dependencies.auth import get_current_user
+from app.intelligence.github_client import NotFoundError
 from app.intelligence.jobs import (
     get_analysis_job,
     start_repository_analysis_job,
@@ -25,6 +26,9 @@ from app.schemas.repository import RepositoryAnalyzeRequest
 from app.services.repository_analyzer import analyze_repository_tree
 from app.services.repository_filter import filter_repository_tree
 from app.services.repository_service import (
+    REPOSITORY_NOT_FOUND_DETAIL,
+    RepositoryNotAccessible,
+    ensure_public_repository,
     fetch_file_content,
     fetch_github_repository,
     fetch_repository_tree,
@@ -39,40 +43,26 @@ router = APIRouter(
 )
 
 
-async def _require_owned_repository(repo_url: str, user_id) -> dict:
-    """Resolve a repo URL to a repository owned by the requesting user.
+# =====================================================
+# PUBLIC-VISIBILITY AUTHORIZATION MODEL
+# =====================================================
+# Any authenticated user may operate on ANY PUBLIC GitHub repository URL.
+# Repository ownership is NOT required for upstream GitHub data. Private
+# repositories are rejected with the same generic 404 as nonexistent ones
+# so the shared server token's extra visibility never leaks.
+#
+# GitScrapper-native resources (repository records, jobs, results, index
+# data, chat) remain strictly scoped to the requesting user — see the
+# {repository_id} routes in repository_intelligence.py / repository_chat.py
+# and get_analysis_job() in intelligence/jobs.py.
 
-    Content/tree endpoints must never act as an arbitrary GitHub proxy:
-    if the URL does not belong to a repository registered BY THIS USER,
-    access is denied regardless of whether the upstream repo is public.
-    """
-    try:
-        from app.intelligence.ingestion import parse_repo_url
 
-        parsed = parse_repo_url(repo_url)
-    except ValueError as error:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=str(error),
-        )
-
-    document = await repositories_collection.find_one(
-        {
-            "user_id": user_id,
-            "$or": [
-                {"full_name": parsed.full_name},
-                {"repo_url": {"$regex": f"/{parsed.owner}/{parsed.repo}(\\.git)?$", "$options": "i"}},
-                {"repo_url": repo_url},
-            ],
-        }
+def _reject_unseen_repository(error: Exception) -> HTTPException:
+    """Uniform 404 for private/nonexistent repositories."""
+    return HTTPException(
+        status_code=status.HTTP_404_NOT_FOUND,
+        detail=REPOSITORY_NOT_FOUND_DETAIL,
     )
-
-    if not document:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Repository not found for this account. Analyze it first.",
-        )
-    return document
 
 
 @router.get("/file")
@@ -81,11 +71,13 @@ async def get_repository_file(
     file_path: str,
     current_user=Depends(get_current_user),
 ):
-    # Authorization first: this endpoint previously proxied ANY GitHub
-    # repository for any logged-in user.
-    await _require_owned_repository(repo_url, current_user["_id"])
-
+    # Public-visibility check BEFORE contents fetch: the GitHub Contents API
+    # response does not carry a `private` flag, so visibility must come from
+    # repository metadata (one cheap /repos call).
     try:
+        metadata = await fetch_github_repository(repo_url)
+        ensure_public_repository(metadata)
+
         file_data = await fetch_file_content(
             repo_url=repo_url,
             file_path=file_path,
@@ -95,6 +87,12 @@ async def get_repository_file(
             "message": "File content fetched successfully",
             "file": file_data,
         }
+
+    except RepositoryNotAccessible as error:
+        raise _reject_unseen_repository(error)
+
+    except NotFoundError as error:
+        raise _reject_unseen_repository(error)
 
     except ValueError as error:
         raise HTTPException(
@@ -134,6 +132,15 @@ async def analyze_repository(
 
     try:
         github_data = await fetch_github_repository(repo_url)
+        # Public-only product: private repositories are rejected before any
+        # record is stored or index job is started.
+        ensure_public_repository(github_data)
+
+    except RepositoryNotAccessible as error:
+        raise _reject_unseen_repository(error)
+
+    except NotFoundError as error:
+        raise _reject_unseen_repository(error)
 
     except ValueError as error:
         raise HTTPException(
@@ -242,10 +249,10 @@ async def get_repository_tree(
     repo_url: str,
     current_user=Depends(get_current_user),
 ):
-    await _require_owned_repository(repo_url, current_user["_id"])
-
     try:
         result = await fetch_repository_tree(repo_url)
+        # Visibility rides on metadata we already fetched — no second call.
+        ensure_public_repository(result["repository"])
         tree = result["tree"]
 
         return {
@@ -261,6 +268,12 @@ async def get_repository_tree(
             "total_items": len(tree.get("tree", [])),
             "tree": tree.get("tree", []),
         }
+
+    except RepositoryNotAccessible as error:
+        raise _reject_unseen_repository(error)
+
+    except NotFoundError as error:
+        raise _reject_unseen_repository(error)
 
     except ValueError as error:
         raise HTTPException(
@@ -286,14 +299,10 @@ async def analyze_repository_tree_route(
     repo_url: str,
     current_user=Depends(get_current_user),
 ):
-    # Authorization first, before any GitHub API call. Without this check
-    # the endpoint acted as an arbitrary GitHub tree proxy for any
-    # authenticated user (including private repos visible to the shared
-    # server token).
-    await _require_owned_repository(repo_url, current_user["_id"])
-
     try:
         result = await fetch_repository_tree(repo_url)
+        # Public-only: gate on metadata already present in the response.
+        ensure_public_repository(result["repository"])
 
         repository_data = result["repository"]
         tree_items = result["tree"].get("tree", [])
@@ -309,6 +318,12 @@ async def analyze_repository_tree_route(
             },
             "statistics": statistics,
         }
+
+    except RepositoryNotAccessible as error:
+        raise _reject_unseen_repository(error)
+
+    except NotFoundError as error:
+        raise _reject_unseen_repository(error)
 
     except ValueError as error:
         raise HTTPException(
@@ -334,11 +349,10 @@ async def filter_repository_files(
     repo_url: str,
     current_user=Depends(get_current_user),
 ):
-    # Authorization first, before any GitHub API call (see /analyze-tree).
-    await _require_owned_repository(repo_url, current_user["_id"])
-
     try:
         result = await fetch_repository_tree(repo_url)
+        # Public-only: gate on metadata already present in the response.
+        ensure_public_repository(result["repository"])
         tree = result["tree"]
 
         filtered = filter_repository_tree(tree.get("tree", []))
@@ -358,6 +372,12 @@ async def filter_repository_files(
             },
             "files": filtered["source_files"] + filtered["config_files"],
         }
+
+    except RepositoryNotAccessible as error:
+        raise _reject_unseen_repository(error)
+
+    except NotFoundError as error:
+        raise _reject_unseen_repository(error)
 
     except ValueError as error:
         raise HTTPException(
@@ -398,11 +418,9 @@ async def start_repository_ai_analysis(
         user_limiter=ai_analysis_start_limiter,
     )
 
-    # Authorization before GitHub API calls: start_repository_analysis_job
-    # fetches metadata + tree upstream, so an unowned URL would leak
-    # repository metadata through the returned job payload.
-    await _require_owned_repository(repo_url, current_user["_id"])
-
+    # Public-visibility enforcement happens inside the job starter at its
+    # metadata fetch (before any job or persistent record is created), so a
+    # brand-new user gets their own user-scoped job for any PUBLIC repo.
     try:
         result = await start_repository_analysis_job(
             repo_url=repo_url,
@@ -410,6 +428,12 @@ async def start_repository_ai_analysis(
             force=force,
         )
         return {"message": "Repository intelligence job started", **result}
+
+    except RepositoryNotAccessible as error:
+        raise _reject_unseen_repository(error)
+
+    except NotFoundError as error:
+        raise _reject_unseen_repository(error)
 
     except ValueError as error:
         raise HTTPException(
