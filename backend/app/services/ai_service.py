@@ -13,7 +13,11 @@ from app.core.logging import get_logger
 
 logger = get_logger("services.ai")
 
-client = AsyncGroq(api_key=settings.groq_api_key)
+client = AsyncGroq(
+    api_key=settings.groq_api_key,
+    timeout=settings.groq_timeout_seconds,
+    max_retries=0,  # retries live in _ask_groq (bounded + classified)
+)
 
 MAX_SOURCE_CHARS = 12000
 CHUNK_SIZE_CHARS = 4500

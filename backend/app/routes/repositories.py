@@ -177,6 +177,10 @@ async def analyze_repository(
         "user_id": current_user["_id"],
         "repo_url": repo_url,
         "github_id": github_data["id"],
+        # Canonical identity — verified against actual GitHub metadata,
+        # independent of the caller's URL spelling.
+        "canonical_url": f"https://github.com/{str(github_data.get('full_name') or '').lower()}",
+        "identity_slug": str(github_data.get("full_name") or "").lower(),
         "name": github_data["name"],
         "full_name": github_data["full_name"],
         "owner": github_data["owner"]["login"],
@@ -483,6 +487,7 @@ async def get_repository_ai_analysis_status(
         )
 
 
+# DEPRECATED: No frontend callers.  Use POST /analyze-ai/start.
 @router.post("/analyze-ai")
 async def analyze_repository_with_ai_route(
     repo_url: str,

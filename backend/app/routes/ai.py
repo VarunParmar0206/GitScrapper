@@ -27,6 +27,9 @@ logger = get_logger("routes.ai")
 router = APIRouter(
     prefix="/api/ai",
     tags=["AI Analysis"],
+    # DEPRECATED: This router's /analyze endpoint has no frontend callers.
+    # Use POST /api/repositories/{id}/files/analyze instead (persistent,
+    # revision-aware, background job).  Kept for backward-compat only.
 )
 
 
@@ -39,6 +42,7 @@ class AnalyzeCodeRequest(BaseModel):
     file_path: str = Field(min_length=1, max_length=500)
 
 
+# DEPRECATED: No frontend callers.  Use POST /api/repositories/{id}/files/analyze.
 @router.post("/analyze")
 async def analyze_file_with_ai(
     request: AnalyzeCodeRequest,

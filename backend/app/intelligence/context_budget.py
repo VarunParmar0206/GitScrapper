@@ -21,7 +21,15 @@ RESERVE_METADATA = 1_200
 RESERVE_SUMMARIES = 1_500
 RESERVE_OUTPUT_RULES = 800
 
-MIN_EVIDENCE_BUDGET = 2_000
+# Minimum evidence every QA prompt must be able to carry. This MUST stay
+# comfortably above one chunk's packed size (chunk cap + citation header),
+# otherwise a correct index still produces ZERO retrievable sources and
+# chat reports "no indexed source code" for repositories that are indexed.
+MIN_EVIDENCE_BUDGET = 3_500
+
+# Hard floor reserved for the fixed sections even when the evidence share
+# grows, so instructions can never be crowded out entirely.
+HARD_FIXED_RESERVE = 3_000
 
 
 @dataclass(frozen=True)
@@ -49,7 +57,16 @@ def allocate_context_budget(
         + RESERVE_SUMMARIES
         + RESERVE_OUTPUT_RULES
     )
-    evidence = max(MIN_EVIDENCE_BUDGET, total - reserved)
+
+    # Evidence gets whatever the fixed reserves leave, but never less than
+    # the floor (a tiny budget cannot hold even one chunk — that exact
+    # situation made chat report healthy indexes as "no indexed source").
+    evidence = max(
+        min(MIN_EVIDENCE_BUDGET, total // 2),
+        total - reserved,
+    )
+    # ...and never so much that the fixed sections cannot fit at all.
+    evidence = min(evidence, max(MIN_EVIDENCE_BUDGET, total - HARD_FIXED_RESERVE))
 
     return ContextBudget(
         total_prompt_chars=total,

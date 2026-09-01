@@ -139,8 +139,18 @@ async def gh_get_json(url: str) -> Any:
     raise last_error or GitHubError(0, "GitHub request failed.")
 
 
-async def gh_download_to_file(url: str, dest_path: str) -> int:
-    """Stream-download an asset (e.g. zipball) to disk. Returns bytes written."""
+async def gh_download_to_file(
+    url: str,
+    dest_path: str,
+    max_bytes: int | None = None,
+) -> int:
+    """Stream-download an asset (e.g. zipball) to disk. Returns bytes written.
+
+    When max_bytes is set, an oversized asset is aborted as soon as it is
+    detected — via the Content-Length header before the transfer starts,
+    and via a running byte count while streaming — so a huge archive can
+    never be fully downloaded just to be rejected afterwards.
+    """
     client = await get_http_client()
     last_error: Exception | None = None
 
@@ -150,11 +160,25 @@ async def gh_download_to_file(url: str, dest_path: str) -> int:
                 "GET", url, headers=github_headers()
             ) as response:
                 if response.status_code == 200:
+                    if max_bytes is not None:
+                        declared = response.headers.get("content-length")
+                        if declared and declared.isdigit() and int(declared) > max_bytes:
+                            raise GitHubError(
+                                413,
+                                f"Asset is {declared} bytes, above the "
+                                f"maximum allowed {max_bytes} bytes.",
+                            )
                     written = 0
                     with open(dest_path, "wb") as handle:
                         async for chunk in response.aiter_bytes(chunk_size=1024 * 256):
-                            handle.write(chunk)
                             written += len(chunk)
+                            if max_bytes is not None and written > max_bytes:
+                                raise GitHubError(
+                                    413,
+                                    f"Asset exceeded the maximum allowed "
+                                    f"{max_bytes} bytes during download.",
+                                )
+                            handle.write(chunk)
                     return written
 
                 body = (await response.aread()).decode("utf-8", errors="replace")

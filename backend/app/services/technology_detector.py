@@ -4,34 +4,13 @@ import os
 from collections import defaultdict
 from typing import Dict, List, Any, Optional
 
-# Extension to language mapping
-LANGUAGE_EXTENSIONS = {
-    '.py': 'Python',
-    '.js': 'JavaScript',
-    '.jsx': 'JavaScript',
-    '.ts': 'TypeScript',
-    '.tsx': 'TypeScript',
-    '.java': 'Java',
-    '.go': 'Go',
-    '.rs': 'Rust',
-    '.rb': 'Ruby',
-    '.php': 'PHP',
-    '.cs': 'C#',
-    '.cpp': 'C/C++',
-    '.c': 'C/C++',
-    '.h': 'C/C++',
-    '.hpp': 'C/C++',
-    '.swift': 'Swift',
-    '.kt': 'Kotlin',
-    '.scala': 'Scala',
-    '.r': 'R',
-    '.dart': 'Dart',
-    '.lua': 'Lua',
-    '.ex': 'Elixir',
-    '.exs': 'Elixir',
-    '.hs': 'Haskell',
-    '.sql': 'SQL',
-}
+from app.intelligence.parsing.languages import EXTENSION_LANGUAGE
+
+# Language detection delegates to the single canonical extension map.
+# Kept as a module-level alias so existing imports keep working; the
+# duplicate private mapping that used to live here is gone.
+LANGUAGE_EXTENSIONS = EXTENSION_LANGUAGE
+
 
 def _parse_json_safely(content: str) -> dict:
     try:
@@ -44,8 +23,9 @@ def _detect_languages(paths: List[str]) -> Dict[str, float]:
     total_code_files = 0
     for p in paths:
         ext = os.path.splitext(p)[1].lower()
-        if ext in LANGUAGE_EXTENSIONS:
-            lang_counts[LANGUAGE_EXTENSIONS[ext]] += 1
+        language = LANGUAGE_EXTENSIONS.get(ext)
+        if language:
+            lang_counts[language] += 1
             total_code_files += 1
             
     if total_code_files == 0:

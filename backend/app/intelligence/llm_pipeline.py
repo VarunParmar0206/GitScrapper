@@ -17,6 +17,7 @@ import asyncio
 import json
 import math
 import re
+import time
 from datetime import datetime, timezone
 from typing import Any, Awaitable, Callable
 
@@ -139,6 +140,23 @@ async def run_intelligence_pipeline(
         )
 
     llm_stage_warnings: list[str] = []
+    stage_timings: dict[str, float] = {}
+
+    class _stage:
+        """Lightweight timing scope: durations + counts only, never content."""
+
+        def __init__(self, name: str):
+            self.name = name
+
+        def __enter__(self):
+            self.t0 = time.perf_counter()
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            stage_timings[self.name] = round(
+                (time.perf_counter() - self.t0), 3
+            )
+            return False
 
     # ---------------------------------------------------------
     # Deterministic inputs
@@ -176,71 +194,72 @@ async def run_intelligence_pipeline(
     # ---------------------------------------------------------
     await report("Repository Overview", 5)
 
-    module_hashes = sorted(m.get("aggregate_hash", "") for m in modules)
-    repo_level_hash = compute_aggregate_hash([
-        *module_hashes,
-        PIPELINE_VERSION,
-        settings.groq_model,
-    ])
+    with _stage("overview"):
+        module_hashes = sorted(m.get("aggregate_hash", "") for m in modules)
+        repo_level_hash = compute_aggregate_hash([
+            *module_hashes,
+            PIPELINE_VERSION,
+            settings.groq_model,
+        ])
 
-    # Force re-analysis: cached AI interpretation stages are invalidated so
-    # the LLM genuinely re-runs. The INDEX is untouched — re-downloading a
-    # repository is not what "re-analyze" means.
-    #
-    # `overview` MUST be bound on BOTH paths before the cache-miss check
-    # below (this was an UnboundLocalError on the normal path). Same shape
-    # as the synthesis stage: cache read only when NOT forcing.
-    overview = None
-    if force_refresh:
-        await invalidate_summaries(repository_id, level="repository")
-        await invalidate_summaries(repository_id, level="architecture")
-    else:
-        overview = await get_cached_summary(
-            repository_id, "repository", "/", repo_level_hash
-        )
-
-    if not isinstance(overview, dict):
-        top_files_rows = [
-            f"{item.get('role', 'source')} | {item['path']} | score={round(item.get('importance_score') or 0, 2)}"
-            for item in files[:25]
-        ]
-        directory_counts: dict[str, int] = {}
-        for item in files:
-            top = item["path"].split("/", 1)[0]
-            directory_counts[top] = directory_counts.get(top, 0) + 1
-
-        overview_input = json.dumps(
-            {
-                "name": repository.get("full_name"),
-                "description": repository.get("description"),
-                "languages": tech_info.get("languages", {}),
-                "frameworks": [f.get("name") for f in tech_info.get("frameworks", [])],
-                "databases": [d.get("name") for d in tech_info.get("databases", [])],
-                "architecture_type": tech_info.get("architecture_type"),
-                "entry_points": tech_info.get("entry_points", [])[:15],
-                "directory_file_counts": directory_counts,
-                "top_files_by_importance": top_files_rows,
-                "readme_excerpt": _clip(readme_excerpt, 2500),
-            },
-            ensure_ascii=False,
-        )
-        overview = await _call_llm(
-            f"Analyze this GitHub repository metadata. Return ONLY JSON:\n"
-            '{{"what_is_this_project": "", "purpose": "", '
-            '"main_technology": "", "project_type": ""}}\n'
-            "Use only the supplied evidence.\n\n"
-            f"EVIDENCE:\n{overview_input}",
-            system="You are GitScrapper AI, a senior software architect.",
-            max_completion_tokens=700,
-        )
-        if not overview:
-            llm_stage_warnings.append(
-                "Repository overview stage returned no usable output."
+        # Force re-analysis: cached AI interpretation stages are invalidated so
+        # the LLM genuinely re-runs. The INDEX is untouched — re-downloading a
+        # repository is not what "re-analyze" means.
+        #
+        # `overview` MUST be bound on BOTH paths before the cache-miss check
+        # below (this was an UnboundLocalError on the normal path). Same shape
+        # as the synthesis stage: cache read only when NOT forcing.
+        overview = None
+        if force_refresh:
+            await invalidate_summaries(repository_id, level="repository")
+            await invalidate_summaries(repository_id, level="architecture")
+        else:
+            overview = await get_cached_summary(
+                repository_id, "repository", "/", repo_level_hash
             )
-        await set_cached_summary(
-            repository_id, "repository", "/", repo_level_hash, overview,
-            metadata={"stage": "overview"},
-        )
+
+        if not isinstance(overview, dict):
+            top_files_rows = [
+                f"{item.get('role', 'source')} | {item['path']} | score={round(item.get('importance_score') or 0, 2)}"
+                for item in files[:25]
+            ]
+            directory_counts: dict[str, int] = {}
+            for item in files:
+                top = item["path"].split("/", 1)[0]
+                directory_counts[top] = directory_counts.get(top, 0) + 1
+
+            overview_input = json.dumps(
+                {
+                    "name": repository.get("full_name"),
+                    "description": repository.get("description"),
+                    "languages": tech_info.get("languages", {}),
+                    "frameworks": [f.get("name") for f in tech_info.get("frameworks", [])],
+                    "databases": [d.get("name") for d in tech_info.get("databases", [])],
+                    "architecture_type": tech_info.get("architecture_type"),
+                    "entry_points": tech_info.get("entry_points", [])[:15],
+                    "directory_file_counts": directory_counts,
+                    "top_files_by_importance": top_files_rows,
+                    "readme_excerpt": _clip(readme_excerpt, 2500),
+                },
+                ensure_ascii=False,
+            )
+            overview = await _call_llm(
+                f"Analyze this GitHub repository metadata. Return ONLY JSON:\n"
+                '{{"what_is_this_project": "", "purpose": "", '
+                '"main_technology": "", "project_type": ""}}\n'
+                "Use only the supplied evidence.\n\n"
+                f"EVIDENCE:\n{overview_input}",
+                system="You are GitScrapper AI, a senior software architect.",
+                max_completion_tokens=700,
+            )
+            if not overview:
+                llm_stage_warnings.append(
+                    "Repository overview stage returned no usable output."
+                )
+            await set_cached_summary(
+                repository_id, "repository", "/", repo_level_hash, overview,
+                metadata={"stage": "overview"},
+            )
 
     # ---------------------------------------------------------
     # L2 — Module summaries
@@ -310,132 +329,145 @@ async def run_intelligence_pipeline(
         )
         await report(f"Module: {module_name}", 10 + 40 * (index + 1) / max(1, total_module_units))
 
-    if selected_modules:
-        semaphore = asyncio.Semaphore(3)
+    with _stage("modules"):
+        if selected_modules:
+            semaphore = asyncio.Semaphore(3)
 
-        async def bounded(index_and_module):
-            index, module = index_and_module
-            async with semaphore:
-                await summarize_module(index, module)
+            async def bounded(index_and_module):
+                index, module = index_and_module
+                async with semaphore:
+                    await summarize_module(index, module)
 
-        await asyncio.gather(*(bounded(pair) for pair in enumerate(selected_modules)))
+            await asyncio.gather(*(bounded(pair) for pair in enumerate(selected_modules)))
 
     # ---------------------------------------------------------
     # L3 — Important file summaries
     # ---------------------------------------------------------
     await report("Important Files", 55)
 
-    selected_for_summary = [
-        item for item in files
-        if not item.get("is_test") and (item.get("importance_score") or 0) > 0.05
-    ]
-    selected_for_summary = select_files_for_llm(
-        [
-            {
-                "path": item["path"],
-                "importance_score": item.get("importance_score") or 0,
-                "importance_signals": {},
-            }
-            for item in selected_for_summary
+    with _stage("important_files"):
+        selected_for_summary = [
+            item for item in files
+            if not item.get("is_test") and (item.get("importance_score") or 0) > 0.05
         ]
-    )[:MAX_FILE_SUMMARY_CALLS]
-
-    file_summaries: dict[str, dict] = {}
-    file_summary_failures: list[dict] = []
-    llm_file_stats = {"selected": len(selected_for_summary), "analyzed": 0, "failed": 0}
-    file_semaphore = asyncio.Semaphore(3)
-
-    async def summarize_file(item: dict) -> None:
-        path = item["path"]
-        file_doc = next((f for f in files if f["path"] == path), {})
-        symbols_cursor = repository_symbols_collection.find(
-            {"repository_id": repository_id, "path": path},
-            {"name": 1, "type": 1, "signature": 1},
-        )
-        symbols = await symbols_cursor.to_list(length=40)
-
-        # Evidence, not just names: the most important code chunks for this
-        # file plus its imports ground the summary in real source.
-        chunks_cursor = repository_chunks_collection.find(
-            {"repository_id": repository_id, "path": path},
-            {"content": 1, "start_line": 1, "end_line": 1,
-             "symbol_names": 1, "importance_score": 1},
-        ).sort("importance_score", -1).limit(2)
-        evidence_chunks = [
-            {
-                "lines": f"{chunk.get('start_line')}-{chunk.get('end_line')}",
-                "symbols": (chunk.get("symbol_names") or [])[:4],
-                "code": str(chunk.get("content", ""))[:900],
-            }
-            async for chunk in chunks_cursor
-            if chunk.get("content")
-        ]
-
-        imports = file_doc.get("imports") or []
-        content_hash = file_doc.get("content_hash") or ""
-
-        # Cache fingerprint includes the EXACT evidence: any source change
-        # (content hash), prompt change, model change or pipeline change
-        # invalidates this summary. Never a constant version string.
-        cache_key = compute_aggregate_hash([
-            content_hash,
-            FILE_SUMMARY_PROMPT_VERSION,
-            settings.groq_model,
-            PIPELINE_VERSION,
-        ])
-        cached = await get_cached_summary(repository_id, "file", path, cache_key)
-        if isinstance(cached, dict):
-            file_summaries[path] = cached
-            return
-
-        header = json.dumps(
-            {
-                "path": path,
-                "role": file_doc.get("role"),
-                "language": file_doc.get("language"),
-                "symbols": [
-                    f"{s.get('type')} {s.get('name')}" for s in symbols
-                ],
-                "imports": imports[:20],
-                "evidence_chunks": evidence_chunks,
-            },
-            ensure_ascii=False,
-        )
-        summary = await _call_llm(
-            f"Explain what this file contributes to its repository. You are given its "
-            f"path, architectural role, symbol table, imports and real code excerpts. "
-            f"Ground every statement in that evidence; do not invent behavior you "
-            f"cannot see. Return ONLY JSON:\n"
-            '{{"summary": "", "responsibility": ""}}\n\n'
-            f"FILE EVIDENCE:\n{header}",
-            system="You are GitScrapper AI, a senior software engineer.",
-            max_completion_tokens=350,
-        )
-        file_summaries[path] = summary
-        await set_cached_summary(repository_id, "file", path, cache_key, summary,
-                                 metadata={"stage": "file"})
-
-    async def bounded_file(item):
-        async with file_semaphore:
-            try:
-                await summarize_file(item)
-                llm_file_stats["analyzed"] += 1
-            except Exception as error:  # noqa: BLE001 — recorded, never silent
-                llm_file_stats["failed"] += 1
-                failure = {
-                    "path": item.get("path"),
-                    "stage": "file_summary",
-                    "error_type": type(error).__name__,
-                    "error_message": str(error)[:300],
-                    "timestamp": _now().isoformat(),
+        selected_for_summary = select_files_for_llm(
+            [
+                {
+                    "path": item["path"],
+                    "importance_score": item.get("importance_score") or 0,
+                    "importance_signals": {},
                 }
-                file_summary_failures.append(failure)
-                logger.warning(
-                    "file_summary_failed",
-                    extra={"path": item.get("path"), "error": failure["error_type"]},
-                )
+                for item in selected_for_summary
+            ]
+        )[:MAX_FILE_SUMMARY_CALLS]
 
-    await asyncio.gather(*(bounded_file(item) for item in selected_for_summary))
+        file_summaries: dict[str, dict] = {}
+        file_summary_failures: list[dict] = []
+        llm_file_stats = {"selected": len(selected_for_summary), "analyzed": 0, "failed": 0}
+        file_semaphore = asyncio.Semaphore(3)
+
+        async def summarize_file(item: dict) -> None:
+            path = item["path"]
+            file_doc = next((f for f in files if f["path"] == path), {})
+            symbols_cursor = repository_symbols_collection.find(
+                {"repository_id": repository_id, "path": path},
+                {"name": 1, "type": 1, "signature": 1},
+            )
+            symbols = await symbols_cursor.to_list(length=40)
+
+            # Evidence, not just names: the most important code chunks for this
+            # file plus its imports ground the summary in real source.
+            chunks_cursor = repository_chunks_collection.find(
+                {"repository_id": repository_id, "path": path},
+                {"content": 1, "start_line": 1, "end_line": 1,
+                 "symbol_names": 1, "importance_score": 1},
+            ).sort("importance_score", -1).limit(2)
+            evidence_chunks = [
+                {
+                    "lines": f"{chunk.get('start_line')}-{chunk.get('end_line')}",
+                    "symbols": (chunk.get("symbol_names") or [])[:4],
+                    "code": str(chunk.get("content", ""))[:900],
+                }
+                async for chunk in chunks_cursor
+                if chunk.get("content")
+            ]
+
+            imports = file_doc.get("imports") or []
+            content_hash = file_doc.get("content_hash") or ""
+
+            # Cache fingerprint includes the EXACT evidence: any source change
+            # (content hash), prompt change, model change or pipeline change
+            # invalidates this summary. Never a constant version string.
+            cache_key = compute_aggregate_hash([
+                content_hash,
+                FILE_SUMMARY_PROMPT_VERSION,
+                settings.groq_model,
+                PIPELINE_VERSION,
+            ])
+            cached = await get_cached_summary(repository_id, "file", path, cache_key)
+            if isinstance(cached, dict):
+                file_summaries[path] = cached
+                return
+
+            header = json.dumps(
+                {
+                    "path": path,
+                    "role": file_doc.get("role"),
+                    "language": file_doc.get("language"),
+                    "symbols": [
+                        f"{s.get('type')} {s.get('name')}" for s in symbols
+                    ],
+                    "imports": imports[:20],
+                    "evidence_chunks": evidence_chunks,
+                },
+                ensure_ascii=False,
+            )
+            summary = await _call_llm(
+                f"Explain what this file contributes to its repository. You are given its "
+                f"path, architectural role, symbol table, imports and real code excerpts. "
+                f"Ground every statement in that evidence; do not invent behavior you "
+                f"cannot see. Return ONLY JSON:\n"
+                '{{"summary": "", "responsibility": ""}}\n\n'
+                f"FILE EVIDENCE:\n{header}",
+                system="You are GitScrapper AI, a senior software engineer.",
+                max_completion_tokens=350,
+            )
+            file_summaries[path] = summary
+            await set_cached_summary(repository_id, "file", path, cache_key, summary,
+                                     metadata={"stage": "file"})
+
+        async def bounded_file(item):
+            async with file_semaphore:
+                try:
+                    await summarize_file(item)
+                    llm_file_stats["analyzed"] += 1
+                except Exception as error:  # noqa: BLE001 — recorded, never silent
+                    llm_file_stats["failed"] += 1
+                    failure = {
+                        "path": item.get("path"),
+                        "stage": "file_summary",
+                        "error_type": type(error).__name__,
+                        "error_message": str(error)[:300],
+                        "timestamp": _now().isoformat(),
+                    }
+                    file_summary_failures.append(failure)
+                    logger.warning(
+                        "file_summary_failed",
+                        extra={"path": item.get("path"), "error": failure["error_type"]},
+                    )
+                finally:
+                    # Per-file progress: this stage previously sat at a flat
+                    # 55% for its entire duration (a minute or more on real
+                    # repositories), which looked exactly like a hang.
+                    done = llm_file_stats["analyzed"] + llm_file_stats["failed"]
+                    pct = 55 + 20 * (done / max(1, len(selected_for_summary)))
+                    await report(
+                        f"Important Files ({done}/{len(selected_for_summary)})",
+                        min(74.9, pct),
+                    )
+
+        if selected_for_summary:
+            await asyncio.gather(*(bounded_file(item) for item in selected_for_summary))
 
     # ---------------------------------------------------------
     # L4 — Architecture synthesis
@@ -477,33 +509,34 @@ async def run_intelligence_pipeline(
     )
 
     synthesis = None
-    if not force_refresh:
-        synthesis = await get_cached_summary(repository_id, "architecture", "synthesis", synthesis_hash)
-    if not isinstance(synthesis, dict):
-        synthesis = await _call_llm(
-            f"{injection_guard}\n"
-            "Combine the evidence into a complete architecture document. "
-            "Return ONLY JSON with keys:\n"
-            "{"
-            '"architecture": {"summary": "", "frontend": "", "backend": "", '
-            '"database": "", "authentication": "", "external_services": []}, '
-            '"how_it_works": {"summary": "", "workflow": ["step"]}, '
-            '"workflows": [{"name": "", "description": "", "steps": []}], '
-            '"issues": [{"severity": "", "title": "", "description": "", "location": ""}], '
-            '"recommendations": [{"priority": "", "recommendation": "", "reason": ""}]'
-            "}\n"
-            "Base every statement on the supplied evidence. Never invent files or APIs. "
-            "If evidence for a section is absent, return an empty string/array for it.\n\n"
-            f"EVIDENCE:\n{synthesis_hash_source[:MAX_PROMPT_CHARS - 1200]}",
-            system="You are GitScrapper AI, a principal software architect.",
-            max_completion_tokens=1800,
-        )
-        if not synthesis:
-            llm_stage_warnings.append(
-                "Architecture synthesis stage returned no usable output."
+    with _stage("synthesis"):
+        if not force_refresh:
+            synthesis = await get_cached_summary(repository_id, "architecture", "synthesis", synthesis_hash)
+        if not isinstance(synthesis, dict):
+            synthesis = await _call_llm(
+                f"{injection_guard}\n"
+                "Combine the evidence into a complete architecture document. "
+                "Return ONLY JSON with keys:\n"
+                "{"
+                '"architecture": {"summary": "", "frontend": "", "backend": "", '
+                '"database": "", "authentication": "", "external_services": []}, '
+                '"how_it_works": {"summary": "", "workflow": ["step"]}, '
+                '"workflows": [{"name": "", "description": "", "steps": []}], '
+                '"issues": [{"severity": "", "title": "", "description": "", "location": ""}], '
+                '"recommendations": [{"priority": "", "recommendation": "", "reason": ""}]'
+                "}\n"
+                "Base every statement on the supplied evidence. Never invent files or APIs. "
+                "If evidence for a section is absent, return an empty string/array for it.\n\n"
+                f"EVIDENCE:\n{synthesis_hash_source[:MAX_PROMPT_CHARS - 1200]}",
+                system="You are GitScrapper AI, a principal software architect.",
+                max_completion_tokens=1800,
             )
-        await set_cached_summary(repository_id, "architecture", "synthesis", synthesis_hash,
-                                 synthesis, metadata={"stage": "synthesis"})
+            if not synthesis:
+                llm_stage_warnings.append(
+                    "Architecture synthesis stage returned no usable output."
+                )
+            await set_cached_summary(repository_id, "architecture", "synthesis", synthesis_hash,
+                                     synthesis, metadata={"stage": "synthesis"})
 
     await report("Finalizing", 92)
 
@@ -735,6 +768,18 @@ async def run_intelligence_pipeline(
 
     await report("Completed", 100)
 
+    # Internal stage timeline: names, durations, counts only — never prompts
+    # or repository content.
+    logger.info(
+        "pipeline_stage_timings",
+        extra={
+            "stages": stage_timings,
+            "files_selected": len(selected_for_summary),
+            "file_summaries_ok": llm_file_stats["analyzed"],
+            "file_summaries_failed": llm_file_stats["failed"],
+        },
+    )
+
     return {
         "analysis": analysis_document,
         "statistics": statistics,
@@ -742,6 +787,10 @@ async def run_intelligence_pipeline(
         "quality": quality_section,
         "validation_report": validation_report,
         "file_summary_failures": file_summary_failures,
+        # Consumed by job diagnostics so the API reports the real number of
+        # files the AI stages selected (the old dead "_selected_paths" key).
+        "files_selected": len(selected_for_summary),
+        "stage_timings": stage_timings,
     }
 
 

@@ -18,6 +18,7 @@ Replaces the old delete-everything-then-rebuild indexer. Key properties:
 import asyncio
 import json
 import re
+import time
 from datetime import datetime, timezone
 from typing import Any, Awaitable, Callable
 
@@ -37,7 +38,11 @@ from app.database.mongodb import (
     repository_modules_collection,
     repository_symbols_collection,
 )
-from app.intelligence.chunking import build_chunks, build_search_text
+from app.intelligence.chunking import (
+    build_chunks,
+    build_fallback_chunks,
+    build_search_text,
+)
 from app.intelligence.graph import (
     build_graph,
     build_module_connectivity,
@@ -51,6 +56,11 @@ from app.intelligence.github_client import (
 from app.intelligence.ingestion import (
     ApiContentProvider,
     DiskContentProvider,
+    FETCH_DECODE_FAILED,
+    FETCH_EMPTY,
+    FETCH_FETCH_FAILED,
+    FETCH_OK,
+    FETCH_SKIPPED_BINARY,
     build_file_records_from_disk,
     build_file_records_from_tree,
     decide_ingestion_strategy,
@@ -58,8 +68,13 @@ from app.intelligence.ingestion import (
     fetch_repository_metadata,
     fetch_repository_tree,
     group_into_modules,
+    normalize_repo_slug,
     parse_repo_url,
     summarize_excluded_from_tree,
+)
+from app.intelligence.index_state import (
+    IndexState,
+    evaluate_persisted_index,
 )
 from app.intelligence.parsing import parse_file
 from app.intelligence.parsing.heuristics import (
@@ -91,6 +106,8 @@ MAX_PARSE_CHARS = 300_000
 BULK_BATCH = 500
 
 ProgressCB = Callable[[str, float, str | None], Awaitable[None]]
+
+logger = get_logger("indexer")
 
 
 def _now() -> datetime:
@@ -151,17 +168,44 @@ async def run_repository_index(
         await report("fetching repository", 2)
 
         repo = parse_repo_url(repo_url)
+
+        # Identity binding: the record this job was started for must still
+        # be the repository the URL points at. A renamed/moved repo makes
+        # the stored URL resolve elsewhere; fail loudly instead of indexing
+        # a different codebase under the old identity.
+        stored_owner = (repository.get("owner") or "").lower()
+        stored_name = (repository.get("name") or "").lower()
+        if stored_owner and stored_name:
+            stored_slug = normalize_repo_slug(stored_owner, stored_name)
+            if repo.slug != stored_slug:
+                raise ValueError(
+                    "Repository identity mismatch: the stored record is "
+                    f"'{stored_slug}' but its URL now resolves to "
+                    f"'{repo.slug}'. Re-register the repository before "
+                    "indexing."
+                )
+
         metadata = await fetch_repository_metadata(repo)
-        tree_result = await fetch_repository_tree(repo)
+        # ONE canonical snapshot: a single /repos call feeds both identity
+        # checks here and strategy selection below; the tree call happens
+        # exactly once and reuses that metadata.
+        tree_result = await fetch_repository_tree(repo, metadata=metadata)
         tree_items: list[dict] = tree_result["items"]
         tree_sha = tree_result["tree_sha"]
 
+        stored_index = repository.get("index") or {}
         if (
             not force
             and tree_sha
-            and repository.get("index", {}).get("status") in {"ready", "partial"}
-            and repository.get("index", {}).get("tree_sha") == tree_sha
-            and repository.get("index", {}).get("schema_version") == INDEX_SCHEMA_VERSION
+            and stored_index.get("status") in {"ready", "partial"}
+            and stored_index.get("tree_sha") == tree_sha
+            and stored_index.get("schema_version") == INDEX_SCHEMA_VERSION
+            # Health guard: a success claim whose own counters show no
+            # semantic evidence (or nothing parsed) must NOT take the
+            # fast path — rebuild instead of reporting an empty index
+            # as up to date.
+            and evaluate_persisted_index(stored_index).state
+            in {IndexState.READY, IndexState.PARTIAL}
         ):
             # Unchanged source + compatible index schema: report the REAL
             # persisted repository-wide statistics, never zeros.
@@ -225,6 +269,18 @@ async def run_repository_index(
         # Outcome ledger for THIS run — initialized before any use below.
         parsed_results: dict[str, dict] = {}
         run_outcomes: dict[str, str] = {}
+        # Files whose content was actually (re)fetched this run — used to
+        # decide whether stored intelligence artifacts (frontend routes,
+        # README excerpt) can be reused instead of re-fetching.
+        reprocessed_paths: set[str] = set()
+        # Stage timings for THIS run (wall-clock seconds, accumulated).
+        timings = {
+            "fetch_parse_seconds": 0.0,
+            "parse_seconds": 0.0,
+            "chunk_seconds": 0.0,
+            "slowest_file": None,
+            "slowest_parse_seconds": 0.0,
+        }
 
         for record in records:
             stored = existing.get(record["path"])
@@ -267,12 +323,24 @@ async def run_repository_index(
             # Explicit skips: never fetch, never parse, always recorded.
             if not record.get("parse_eligible", True):
                 reason = record.get("skip_reason") or "not analyzable"
-                outcome = {
-                    "binary_asset": "skipped_binary",
-                    "generated_code": "skipped_generated",
-                    "too_large": "skipped_too_large",
-                    "minified": "skipped_minified",
-                }.get(reason, "skipped_not_source")
+                category = record.get("category") or ""
+                # Binary-family reasons split by the authoritative category
+                # so images/archives/binaries are honestly distinguishable
+                # in coverage accounting.
+                if reason == "binary_asset":
+                    outcome = {
+                        "image": "skipped_image",
+                        "archive": "skipped_archive",
+                    }.get(category, "skipped_binary")
+                else:
+                    outcome = {
+                        "binary_asset": "skipped_binary",
+                        "generated_code": "skipped_generated",
+                        "too_large": "skipped_too_large",
+                        "minified": "skipped_minified",
+                        "vendor_code": "skipped_vendor",
+                        "lockfile": "skipped_lockfile",
+                    }.get(reason, "skipped_not_source")
                 run_outcomes[path] = outcome
                 parsed_results[path] = {
                     "record": record,
@@ -284,31 +352,41 @@ async def run_repository_index(
                 return
 
             try:
-                content = await provider.get_content(path, max_chars=MAX_PARSE_CHARS)
-                if content is None:
-                    # Distinguish fetch failure from empty content.
-                    run_outcomes[path] = "fetch_failed"
+                reprocessed_paths.add(path)
+                # Canonical outcome contract: the SAME vocabulary for both
+                # content sources. An empty zipball member and an empty
+                # API file are both "empty"; a binary payload is skipped,
+                # never mistaken for an empty source file.
+                fetched = await provider.fetch(path, max_chars=MAX_PARSE_CHARS)
+                outcome = fetched.outcome
+
+                if outcome != FETCH_OK:
+                    run_outcomes[path] = {
+                        FETCH_EMPTY: "empty",
+                        FETCH_SKIPPED_BINARY: "skipped_binary",
+                        FETCH_FETCH_FAILED: "fetch_failed",
+                        FETCH_DECODE_FAILED: "decode_failed",
+                    }[outcome]
                     parsed_results[path] = {
                         "record": record,
                         "content": "",
                         "parsed": None,
                         "content_hash": "",
-                        "error": "Content unavailable from repository source.",
+                        **(
+                            {"error": fetched.detail}
+                            if outcome
+                            in {FETCH_FETCH_FAILED, FETCH_DECODE_FAILED}
+                            else {}
+                        ),
                     }
                     return
-                if not content.strip():
-                    run_outcomes[path] = "empty"
-                    parsed_results[path] = {
-                        "record": record,
-                        "content": "",
-                        "parsed": None,
-                        "content_hash": "",
-                    }
-                    return
+
+                content = fetched.content or ""
 
                 # CPU-heavy work (AST/tree-sitter parse, hashing, security
                 # regexes) runs in the thread pool so batches parallelize
                 # instead of serializing on the event loop.
+                parse_started = time.perf_counter()
                 parsed, content_hash, security_findings = await asyncio.to_thread(
                     _parse_and_scan,
                     content,
@@ -316,9 +394,20 @@ async def run_repository_index(
                     path,
                     record.get("category"),
                 )
-                run_outcomes[path] = (
-                    "parsed" if parsed.get("parse_ok") else "parse_failed"
-                )
+                parse_elapsed = time.perf_counter() - parse_started
+                timings["parse_seconds"] += parse_elapsed
+                if parse_elapsed > timings["slowest_parse_seconds"]:
+                    timings["slowest_parse_seconds"] = round(parse_elapsed, 4)
+                    timings["slowest_file"] = path
+
+                # TRUTHFUL outcome: clean AST success, degraded fallback,
+                # or outright failure — never collapsed into one bucket.
+                if parsed.get("parse_ok"):
+                    run_outcomes[path] = "parsed"
+                elif parsed.get("parse_degraded"):
+                    run_outcomes[path] = "parse_fallback"
+                else:
+                    run_outcomes[path] = "parse_failed"
                 parsed_results[path] = {
                     "record": record,
                     "content": content,
@@ -442,18 +531,32 @@ async def run_repository_index(
         # ------------------------------------------------------------
         # Frontend routes (deterministic, stored — LLM never regenerates)
         # ------------------------------------------------------------
+        prior_intelligence = repository.get("intelligence") or {}
+        prior_routes = prior_intelligence.get("frontend_routes") or []
+        route_file_paths = [
+            record["path"] for record in records
+            if record["filename"].lower() in FRONTEND_ROUTE_FILES
+        ]
         frontend_routes: list[dict] = []
-        for record in records:
-            if record["filename"].lower() in FRONTEND_ROUTE_FILES:
-                content = parsed_results.get(record["path"], {}).get("content")
-                if content is None:
-                    content = await provider.get_content(record["path"], max_chars=40_000)
-                if content:
-                    frontend_routes.extend(
-                        extract_frontend_routes(content, record["path"])
-                    )
-            if len(frontend_routes) > 150:
-                break
+        if (
+            prior_routes
+            and not any(path in reprocessed_paths for path in route_file_paths)
+        ):
+            # No route file changed this run: keep the stored deterministic
+            # capture instead of re-fetching unchanged files over the API.
+            frontend_routes = list(prior_routes)[:150]
+        else:
+            for record in records:
+                if record["filename"].lower() in FRONTEND_ROUTE_FILES:
+                    content = parsed_results.get(record["path"], {}).get("content")
+                    if content is None:
+                        content = await provider.get_content(record["path"], max_chars=40_000)
+                    if content:
+                        frontend_routes.extend(
+                            extract_frontend_routes(content, record["path"])
+                        )
+                if len(frontend_routes) > 150:
+                    break
 
         # ------------------------------------------------------------
         # Import resolution + symbol table
@@ -490,7 +593,29 @@ async def run_repository_index(
                 tsconfig_paths=tsconfig_paths,
             ) if parsed else []
 
-            chunks = build_chunks(result["content"], parsed) if parsed and result["content"] else []
+            # Semantic chunks come ONLY from structural parsers (clean or
+            # degraded-zero-symbol enrichments aside): anything that fell
+            # back to the regex parser gets deterministic line windows so
+            # weak heuristics never masquerade as trusted structure.
+            chunk_started = time.perf_counter()
+            structural_source = bool(
+                parsed
+                and (
+                    parsed.get("parser") in {"python_ast", "tree_sitter"}
+                    or parsed.get("parse_ok")
+                )
+                and (symbols or imports)
+            )
+            if structural_source and result["content"]:
+                chunks = build_chunks(result["content"], parsed)
+                default_chunk_type = "symbol"
+            elif result["content"]:
+                chunks = build_fallback_chunks(result["content"])
+                default_chunk_type = "fallback"
+            else:
+                chunks = []
+                default_chunk_type = "empty"
+            timings["chunk_seconds"] += time.perf_counter() - chunk_started
 
             file_documents.append(
                 {
@@ -514,11 +639,20 @@ async def run_repository_index(
                     "is_test": record.get("is_test", False),
                     "is_generated": record.get("is_generated", False),
                     "is_binary": record.get("is_binary", False),
+                    # Canonical inventory fields: is_parseable is the
+                    # stable public name for the eligibility decision;
+                    # revision_tree_sha stamps WHICH revision this
+                    # inventory record was taken at.
+                    "is_parseable": record.get("parse_eligible", False),
+                    "revision_tree_sha": tree_sha,
                     "parse_eligible": record.get("parse_eligible", False),
                     "skip_reason": result.get("skip_reason"),
                     "parse_status": (
                         "ok" if outcome == "parsed"
-                        else "failed" if outcome in {"parse_failed", "fetch_failed"}
+                        else "fallback" if outcome == "parse_fallback"
+                        else "empty" if outcome == "empty"
+                        else "failed"
+                        if outcome in {"parse_failed", "fetch_failed", "decode_failed"}
                         else "skipped"
                     ),
                     "outcome": outcome or None,
@@ -556,6 +690,7 @@ async def run_repository_index(
                         "line_start": symbol.get("line_start", 1),
                         "line_end": symbol.get("line_end", symbol.get("line_start", 1)),
                         "is_exported": symbol.get("is_exported", True),
+                        "revision_tree_sha": tree_sha,
                         "indexed_at": _now(),
                     }
                 )
@@ -600,13 +735,17 @@ async def run_repository_index(
                         "filename": record["filename"],
                         "language": record.get("language", "Other"),
                         "category": record.get("category", "other"),
+                        # `kind` carries the ROLE (retrieval boosts on it);
+                        # `chunk_type` says how this chunk was produced.
                         "kind": record.get("role", "source"),
+                        "chunk_type": chunk.get("kind", default_chunk_type),
                         "start_line": chunk["start_line"],
                         "end_line": chunk["end_line"],
                         "content": chunk["content"],
                         "symbol_names": chunk["symbol_names"],
                         "parent_symbol": chunk.get("parent_symbol"),
                         "truncated": chunk.get("truncated", False),
+                        "revision_tree_sha": tree_sha,
                         "imports": import_refs[:50],
                         "importance_score": 0.0,
                         "search_text": search_text,
@@ -706,7 +845,6 @@ async def run_repository_index(
         all_edges = [edge async for edge in all_edges_cursor]
 
         all_paths = sorted(current_paths)
-        graph = build_graph(all_paths, all_edges, endpoints=[])
 
         # Endpoint records for flows come from the symbol collection.
         endpoint_cursor = repository_symbols_collection.find(
@@ -727,6 +865,9 @@ async def run_repository_index(
         ]
 
         graph = build_graph(all_paths, all_edges, endpoints_for_graph)
+        # NOTE: the previous duplicate build_graph(all_paths, edges, [])
+        # call (which computed PageRank over the full graph just to be
+        # discarded) was removed — one graph computation per run.
 
         # Enrich records with parsed facts for ranking (all files).
         facts_by_path: dict[str, dict] = {}
@@ -821,6 +962,16 @@ async def run_repository_index(
             )
 
         if module_docs:
+            # Modules are upserted per path; module documents for paths that
+            # no longer exist in this inventory must be deleted, or the graph
+            # keeps reporting ghost modules (e.g. "__root__: 10 files" while
+            # the index holds 6) and statistics diverge between screens.
+            await repository_modules_collection.delete_many(
+                {
+                    "repository_id": repository_id,
+                    "path": {"$nin": list(module_groups.keys())},
+                }
+            )
             await repository_modules_collection.bulk_write(
                 [
                     ReplaceOne(
@@ -838,14 +989,30 @@ async def run_repository_index(
         # README excerpt + aggregate security findings + honest final state
         # ------------------------------------------------------------
         readme_excerpt = ""
-        for record in records:
-            if record["filename"].lower().startswith("readme"):
-                content = parsed_results.get(record["path"], {}).get("content")
-                if content is None:
-                    content = await provider.get_content(record["path"], max_chars=4_000)
-                if content:
-                    readme_excerpt = content[:4_000]
-                break
+        readme_record = next(
+            (
+                record for record in records
+                if record["filename"].lower().startswith("readme")
+            ),
+            None,
+        )
+        prior_excerpt = prior_intelligence.get("readme_excerpt") or ""
+        if (
+            readme_record is not None
+            and prior_excerpt
+            and readme_record["path"] not in reprocessed_paths
+        ):
+            # README unchanged this run: reuse the stored excerpt rather
+            # than re-fetching an unchanged file.
+            readme_excerpt = prior_excerpt
+        elif readme_record is not None:
+            content = parsed_results.get(readme_record["path"], {}).get("content")
+            if content is None:
+                content = await provider.get_content(
+                    readme_record["path"], max_chars=4_000
+                )
+            if content:
+                readme_excerpt = content[:4_000]
 
         # Security findings across ALL indexed files (changed + unchanged),
         # so incremental runs never lose prior scan coverage.
@@ -888,7 +1055,13 @@ async def run_repository_index(
             endpoint_count=len(endpoints_for_graph),
             security_findings_count=security_summary["total"],
         )
-        index_status, index_warnings = decide_index_status(quality)
+        # The corrupt-index rule needs the PERSISTED counters (repository
+        # truth), not just this run's batch.
+        index_status, index_warnings = decide_index_status(
+            quality,
+            persisted_chunks=repo_totals["chunks"],
+            persisted_symbols=repo_totals["symbols"],
+        )
         quality["status"] = index_status
         quality["warnings"] = index_warnings
 
@@ -935,6 +1108,17 @@ async def run_repository_index(
 
         await report(index_status, 100)
 
+        timings["fetch_parse_seconds"] = round(timings.pop("fetch_parse_seconds"), 3)
+        timings["parse_seconds"] = round(timings["parse_seconds"], 3)
+        timings["chunk_seconds"] = round(timings["chunk_seconds"], 3)
+        logger.info(
+            "index_stage_timings",
+            extra={
+                "files_processed": len(parsed_results),
+                **timings,
+            },
+        )
+
         return {
             "status": index_status,
             "strategy": strategy,
@@ -949,6 +1133,7 @@ async def run_repository_index(
             "flows": len(flows),
             "coverage_pct": quality["coverage_pct"],
             "quality": quality,
+            "timings": dict(timings),
         }
 
     except Exception as error:
@@ -968,10 +1153,12 @@ async def run_repository_index(
 
 
 async def get_index_statistics(repository_id: ObjectId) -> dict[str, Any]:
-    """Repository-wide persisted index counts.
+    """CANONICAL repository-wide statistics — the single source of truth.
 
-    Single source of truth for 'how big is this index' — used by the
-    unchanged fast-path, finalize counters, job diagnostics, and the API.
+    Every consumer (unchanged fast-path, finalize counters, job
+    diagnostics, the statistics API) must read counts from here instead
+    of recomputing them independently, so no two surfaces can disagree
+    about how big or healthy an index is.
     """
     files = await repository_files_collection.count_documents(
         {"repository_id": repository_id}
@@ -989,15 +1176,35 @@ async def get_index_statistics(repository_id: ObjectId) -> dict[str, Any]:
         {"repository_id": repository_id, "type": "endpoint"}
     )
 
+    # Canonical inventory buckets derived from the authoritative per-file
+    # records — never from a run's transient batch.
+    source_files = await repository_files_collection.count_documents(
+        {"repository_id": repository_id, "category": "source"}
+    )
+    parsed_files = await repository_files_collection.count_documents(
+        {"repository_id": repository_id, "parse_status": "ok"}
+    )
+    failed_files = await repository_files_collection.count_documents(
+        {"repository_id": repository_id, "parse_status": "failed"}
+    )
+    skipped_files = await repository_files_collection.count_documents(
+        {"repository_id": repository_id, "parse_status": "skipped"}
+    )
+
     repo_doc = await repositories_collection.find_one(
         {"_id": repository_id},
-        {"index.quality.coverage_pct": 1},
+        {
+            "index.quality.coverage_pct": 1,
+            "index.tree_sha": 1,
+            "index.status": 1,
+            "source_revision": 1,
+        },
     )
-    coverage = (
-        ((repo_doc or {}).get("index") or {}).get("quality", {}).get("coverage_pct")
-        if repo_doc
-        else None
-    )
+    index_doc = ((repo_doc or {}).get("index") or {}) if repo_doc else {}
+    coverage = index_doc.get("quality", {}).get("coverage_pct")
+    tree_sha = index_doc.get("tree_sha")
+    if not tree_sha:
+        tree_sha = ((repo_doc or {}).get("source_revision") or {}).get("tree_sha")
 
     return {
         "files": files,
@@ -1006,6 +1213,14 @@ async def get_index_statistics(repository_id: ObjectId) -> dict[str, Any]:
         "edges": edges,
         "endpoints": endpoints,
         "coverage_pct": coverage,
+        # Canonical statistics block.
+        "total_files": files,
+        "source_files": source_files,
+        "parsed_files": parsed_files,
+        "failed_files": failed_files,
+        "skipped_files": skipped_files,
+        "revision": {"tree_sha": tree_sha},
+        "index_status": index_doc.get("status"),
     }
 
 
@@ -1105,10 +1320,18 @@ def _seed_unchanged_outcomes(stored_docs: dict[str, dict]) -> dict[str, str]:
         status = (doc.get("parse_status") or "").lower()
         if status == "ok":
             seeded[path] = "parsed"
+        elif status == "fallback":
+            seeded[path] = "parse_fallback"
         elif status == "failed":
             seeded[path] = "parse_failed"
+        elif status == "empty":
+            seeded[path] = "empty"
         elif status == "skipped":
-            seeded[path] = "skipped_not_source"
+            outcome = doc.get("outcome")
+            if isinstance(outcome, str) and outcome.startswith("skipped_"):
+                seeded[path] = outcome
+            else:
+                seeded[path] = "skipped_not_source"
         else:
             # Legacy documents predate parse_status.
             seeded[path] = "parsed" if doc.get("content_hash") else "empty"

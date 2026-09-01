@@ -31,8 +31,17 @@ async def lifespan(app: FastAPI):
     await ensure_indexes()
     await resume_pending_jobs()
 
+    from app.intelligence.file_analysis_scheduler import (
+        configure_scheduler,
+        scheduler,
+    )
+
+    configure_scheduler(settings.file_analysis_max_concurrent)
+    await scheduler.start()
+
     yield
 
+    await scheduler.stop()
     await close_http_client()
     await close_mongodb_connection()
 

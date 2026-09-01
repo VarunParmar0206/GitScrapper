@@ -318,26 +318,18 @@ def _pack_evidence(chunks: list[dict], budget_chars: int) -> tuple[str, list[dic
     Every source gets a stable SRC-### id that the model MUST cite in its
     answer; the answer layer verifies cited ids against this set, so a
     fabricated id or path is detectable deterministically.
+
+    Guarantee: whenever at least one chunk with content exists, AT LEAST ONE
+    source is packed — the first chunk is truncated to fit the budget rather
+    than dropped. (A budget smaller than one chunk previously broke out of
+    the loop before packing anything, which made perfectly indexed repos
+    answer "no indexed source code".)
     """
     blocks: list[str] = []
     sources: list[dict] = []
     total = 0
 
-    for index, chunk in enumerate(chunks, start=1):
-        content = str(chunk.get("content", "")).strip()
-        if not content:
-            continue
-        truncated_note = ""
-        if len(content) > MAX_CHARS_PER_CHUNK:
-            content = content[:MAX_CHARS_PER_CHUNK]
-            truncated_note = " (excerpt)"
-
-        source_id = f"SRC-{index:03d}"
-        symbol_names = [
-            str(name) for name in chunk.get("symbol_names", [])
-            if str(name) != "<module>"
-        ]
-
+    def build_block(source_id, content, truncated_note, symbol_names):
         header = (
             f"[{source_id}]{truncated_note}\n"
             f"FILE: {chunk.get('path', 'unknown')}\n"
@@ -346,8 +338,34 @@ def _pack_evidence(chunks: list[dict], budget_chars: int) -> tuple[str, list[dic
         symbol_line = ""
         if symbol_names:
             symbol_line = f"SYMBOLS: {', '.join(symbol_names[:6])}\n"
+        return f"{header}{symbol_line}```text\n{content}\n```"
 
-        block = f"{header}{symbol_line}```text\n{content}\n```"
+    for index, chunk in enumerate(chunks, start=1):
+        content = str(chunk.get("content", "")).strip()
+        if not content:
+            continue
+
+        source_id = f"SRC-{index:03d}"
+        symbol_names = [
+            str(name) for name in chunk.get("symbol_names", [])
+            if str(name) != "<module>"
+        ]
+
+        truncated_note = ""
+        if len(content) > MAX_CHARS_PER_CHUNK:
+            content = content[:MAX_CHARS_PER_CHUNK]
+            truncated_note = " (excerpt)"
+
+        block = build_block(source_id, content, truncated_note, symbol_names)
+
+        if total + len(block) > budget_chars and index == 1:
+            # First chunk must ALWAYS make it in: truncate to whatever fits.
+            overhead = len(block) - len(content)
+            allowance = max(200, budget_chars - overhead - 20)
+            content = content[:allowance]
+            truncated_note = " (excerpt)"
+            block = build_block(source_id, content, truncated_note, symbol_names)
+
         if total + len(block) > budget_chars:
             break
         total += len(block)

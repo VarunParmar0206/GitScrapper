@@ -81,6 +81,12 @@ class Settings:
         self.groq_api_key = os.getenv("GROQ_API_KEY")
         self.groq_model = os.getenv("GROQ_MODEL", "openai/gpt-oss-120b")
 
+        # Hard wall-clock ceiling for ONE Groq request. Without it a hung
+        # provider connection stalls an analysis unit indefinitely; with it
+        # the call raises, the unit records an honest failure/degraded
+        # state, and the job still reaches a terminal status.
+        self.groq_timeout_seconds = _int("GROQ_TIMEOUT_SECONDS", "120")
+
         self.groq_tpm_limit = _int("GROQ_TPM_LIMIT", "8000")
         self.groq_tpm_safety_ratio = _float("GROQ_TPM_SAFETY_RATIO", "0.75")
         self.groq_max_prompt_chars = _int("GROQ_MAX_PROMPT_CHARS", "7000")
@@ -136,6 +142,17 @@ class Settings:
             cookie_secure_override
             if cookie_secure_override is not None
             else self.environment == "production"
+        )
+
+        # Automatic per-file AI analysis after deterministic indexing
+        # completes. When enabled, eligible files are enqueued for
+        # background analysis without any user interaction.
+        self.file_analysis_auto_enabled = (
+            os.getenv("FILE_ANALYSIS_AUTO_ENABLED", "1") != "0"
+        )
+        # Upper bound on concurrent Groq calls across ALL repositories.
+        self.file_analysis_max_concurrent = _int(
+            "FILE_ANALYSIS_MAX_CONCURRENT", "3"
         )
 
     def validate(self) -> None:
@@ -218,7 +235,14 @@ SYNTHESIS_PROMPT_VERSION = "validated-synthesis-v1"
 ANALYSIS_PIPELINE_VERSION = PIPELINE_VERSION
 ANALYSIS_SCHEMA_VERSION = "2"
 
+# Identity for persistent per-file AI analysis. Bump when the file-analysis
+# prompt, result schema or execution semantics change incompatibly; analyses
+# stamped with an older version read back as stale and may be re-run.
+FILE_ANALYSIS_VERSION = "file-analysis-v1"
+
 # Identity for the INDEX layer: bump when indexed artifacts change meaning
 # (new fields downstream stages depend on, changed chunking, etc.). An index
 # built by an older schema is treated as stale and rebuilt.
 INDEX_SCHEMA_VERSION = "3"
+
+

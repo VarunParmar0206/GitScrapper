@@ -32,6 +32,11 @@ analysis_units_collection = database["analysis_units"]
 
 repository_files_collection = database["repository_files"]
 
+# Persistent per-file AI analysis (one current result per repository+path,
+# revision/provenance-stamped). Distinct from repository_summaries, which is
+# a regenerable content-hash cache without status/provenance semantics.
+repository_file_analyses_collection = database["repository_file_analyses"]
+
 repository_chunks_collection = database["repository_chunks"]
 
 repository_symbols_collection = database["repository_symbols"]
@@ -89,6 +94,15 @@ INDEX_SPECS = [
             ("kind", ASCENDING),
         ],
     ),
+    # Work-unit uniqueness for file-granular jobs: at most ONE job document
+    # per logical unit (repository+path+revision+analysis version). Only
+    # documents carrying a dedupe_key participate (legacy jobs unaffected).
+    _index_spec(
+        analysis_jobs_collection,
+        [("dedupe_key", ASCENDING)],
+        unique=True,
+        partialFilterExpression={"dedupe_key": {"$exists": True}},
+    ),
     _index_spec(analysis_units_collection, [("unit_id", ASCENDING)], unique=True),
     _index_spec(analysis_units_collection, [("job_id", ASCENDING), ("order", ASCENDING)]),
 
@@ -101,6 +115,19 @@ INDEX_SPECS = [
     _index_spec(repository_files_collection, [("repository_id", ASCENDING), ("github_sha", ASCENDING)]),
     _index_spec(repository_files_collection, [("repository_id", ASCENDING), ("content_hash", ASCENDING)]),
     _index_spec(repository_files_collection, [("repository_id", ASCENDING), ("importance_score", ASCENDING)]),
+
+    # File analyses: the canonical lookup is "current analysis for this
+    # repository+path"; uniqueness there is what makes Analyze File
+    # idempotent (one current result per file).
+    _index_spec(
+        repository_file_analyses_collection,
+        [("repository_id", ASCENDING), ("path", ASCENDING)],
+        unique=True,
+    ),
+    _index_spec(
+        repository_file_analyses_collection,
+        [("repository_id", ASCENDING), ("status", ASCENDING)],
+    ),
 
     # Chunks
     _index_spec(

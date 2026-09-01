@@ -67,6 +67,7 @@ async def get_repository_index_status(
     }
 
 
+# DEPRECATED: No frontend callers.  Use POST /{id}/reindex in repository_intelligence.py.
 @router.post("/{repository_id}/index")
 async def reindex_repository(
     repository_id: str,

@@ -14,22 +14,36 @@ from typing import Any
 
 # Outcome buckets recorded per file by the indexer.
 OUTCOME_PARSED = "parsed"
+OUTCOME_PARSE_FALLBACK = "parse_fallback"
 OUTCOME_PARSE_FAILED = "parse_failed"
 OUTCOME_FETCH_FAILED = "fetch_failed"
+OUTCOME_DECODE_FAILED = "decode_failed"
 OUTCOME_SKIPPED_BINARY = "skipped_binary"
+OUTCOME_SKIPPED_IMAGE = "skipped_image"
+OUTCOME_SKIPPED_ARCHIVE = "skipped_archive"
 OUTCOME_SKIPPED_GENERATED = "skipped_generated"
 OUTCOME_SKIPPED_TOO_LARGE = "skipped_too_large"
 OUTCOME_SKIPPED_MINIFIED = "skipped_minified"
+OUTCOME_SKIPPED_VENDOR = "skipped_vendor"
+OUTCOME_SKIPPED_LOCKFILE = "skipped_lockfile"
 OUTCOME_SKIPPED_NOT_SOURCE = "skipped_not_source"
 OUTCOME_EMPTY = "empty"
 
 # Outcomes that mean "we tried and it did not work".
-FAILURE_OUTCOMES = {OUTCOME_PARSE_FAILED, OUTCOME_FETCH_FAILED}
+FAILURE_OUTCOMES = {
+    OUTCOME_PARSE_FAILED,
+    OUTCOME_FETCH_FAILED,
+    OUTCOME_DECODE_FAILED,
+}
 SKIPPED_OUTCOMES = {
     OUTCOME_SKIPPED_BINARY,
+    OUTCOME_SKIPPED_IMAGE,
+    OUTCOME_SKIPPED_ARCHIVE,
     OUTCOME_SKIPPED_GENERATED,
     OUTCOME_SKIPPED_TOO_LARGE,
     OUTCOME_SKIPPED_MINIFIED,
+    OUTCOME_SKIPPED_VENDOR,
+    OUTCOME_SKIPPED_LOCKFILE,
     OUTCOME_SKIPPED_NOT_SOURCE,
 }
 
@@ -60,15 +74,35 @@ def compute_quality(
     )
     parse_failures = counts.get(OUTCOME_PARSE_FAILED, 0)
     fetch_failures = counts.get(OUTCOME_FETCH_FAILED, 0)
+    decode_failures = counts.get(OUTCOME_DECODE_FAILED, 0)
     parsed_ok = counts.get(OUTCOME_PARSED, 0)
+    parse_fallback = counts.get(OUTCOME_PARSE_FALLBACK, 0)
 
-    # Analyzable = everything we attempted to parse (parsed or failed).
-    analyzable = parsed_ok + parse_failures + fetch_failures + counts.get(OUTCOME_EMPTY, 0)
-    attempted = analyzable  # alias for clarity below
+    # Analyzable = everything we attempted to parse (parsed or failed),
+    # including empty files for transparency.
+    analyzable = (
+        parsed_ok
+        + parse_fallback
+        + parse_failures
+        + fetch_failures
+        + decode_failures
+        + counts.get(OUTCOME_EMPTY, 0)
+    )
+    empty_files = counts.get(OUTCOME_EMPTY, 0)
+    # Coverage numerator counts files that PRODUCED usable evidence,
+    # including degraded-but-chunked fallback parses. Empty files are
+    # neither evidence nor failures — they must not dilute coverage.
+    evidence_ok = parsed_ok + parse_fallback
+    attempted = analyzable - empty_files
 
-    coverage_pct = round(parsed_ok / attempted * 100.0, 1) if attempted else 100.0
+    coverage_pct = round(evidence_ok / attempted * 100.0, 1) if attempted else 100.0
 
     warnings: list[str] = []
+    if parse_fallback:
+        warnings.append(
+            f"{parse_fallback} file(s) were indexed through fallback parsing; "
+            "their symbol structure is degraded."
+        )
     if parse_failures:
         warnings.append(
             f"{parse_failures} file(s) failed to parse; their content is not reflected in the analysis."
@@ -76,6 +110,10 @@ def compute_quality(
     if fetch_failures:
         warnings.append(
             f"{fetch_failures} file(s) could not be fetched from the repository source."
+        )
+    if decode_failures:
+        warnings.append(
+            f"{decode_failures} file(s) could not be decoded as text."
         )
 
     skipped_total = sum(counts.get(outcome, 0) for outcome in SKIPPED_OUTCOMES)
@@ -95,9 +133,13 @@ def compute_quality(
         # separately in inventory_excluded.
         "files_discovered": len(outcomes),
         "files_analyzable": analyzable,
+        "files_empty": empty_files,
         "files_parsed": parsed_ok,
+        "files_parse_fallback": parse_fallback,
+        "files_evidence_ok": evidence_ok,
         "files_parse_failed": parse_failures,
         "files_fetch_failed": fetch_failures,
+        "files_decode_failed": decode_failures,
         "files_skipped": skipped_total,
         "inventory_excluded": inventory_summary,
         "chunks_created": chunk_count,
@@ -110,19 +152,30 @@ def compute_quality(
     }
 
 
-def decide_index_status(quality: dict[str, Any]) -> tuple[str, list[str]]:
+def decide_index_status(
+    quality: dict[str, Any],
+    *,
+    persisted_chunks: int | None = None,
+    persisted_symbols: int | None = None,
+) -> tuple[str, list[str]]:
     """Decide honest index status from computed quality.
 
     Rules:
-    - No analyzable files at all -> ready_with_warnings only when there was
-      genuinely nothing to analyze; otherwise the run failed.
+    - No analyzable files at all -> ready with an explicit limitation
+      warning only when there was genuinely nothing to analyze.
     - Every analyzable file failed -> failed.
+    - Files claim parse success but the persisted index holds zero chunks
+      AND zero symbols -> corrupt_index (semantic evidence is missing).
+      Evaluated ONLY when the caller passes persisted counters — quality
+      built without them cannot prove or disprove emptiness.
     - Some failures or low coverage -> partial.
     - Otherwise -> ready.
     """
     warnings = list(quality.get("warnings") or [])
     analyzable = quality.get("files_analyzable", 0)
-    parsed = quality.get("files_parsed", 0)
+    # "Evidence-producing" files include degraded fallback parses — they
+    # produced chunks, which is what READY must stand behind.
+    parsed = quality.get("files_evidence_ok", quality.get("files_parsed", 0))
     discovered = quality.get("files_discovered", 0)
 
     if discovered == 0:
@@ -140,7 +193,22 @@ def decide_index_status(quality: dict[str, Any]) -> tuple[str, list[str]]:
             "None of the analyzable files could be parsed or fetched.",
         ] + warnings
 
-    failures = quality.get("files_parse_failed", 0) + quality.get("files_fetch_failed", 0)
+    if (
+        persisted_chunks is not None
+        and persisted_symbols is not None
+        and persisted_chunks == 0
+        and persisted_symbols == 0
+    ):
+        return "corrupt_index", [
+            "Files were parsed but no chunks or symbols were stored; "
+            "the semantic index is empty.",
+        ] + warnings
+
+    failures = (
+        quality.get("files_parse_failed", 0)
+        + quality.get("files_fetch_failed", 0)
+        + quality.get("files_decode_failed", 0)
+    )
     coverage = quality.get("coverage_pct", 0.0)
 
     if failures == 0 and coverage >= READY_COVERAGE_THRESHOLD:

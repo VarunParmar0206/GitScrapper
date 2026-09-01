@@ -108,8 +108,18 @@ def parse(family: str, content: str, file_path: str) -> dict:
 # HELPERS
 # =====================================================
 
-def _text(node, content: str) -> str:
-    return content[node.start_byte : node.end_byte]
+def _text(node, source_bytes: bytes) -> str:
+    """Node text via BYTE offsets against the encoded source.
+
+    Tree-sitter node offsets are always byte offsets into the buffer that
+    was parsed (`content.encode("utf-8")`). Slicing the DECODED string with
+    them silently corrupted every symbol whose file contained any multi-byte
+    character before it (e.g. a Unicode chess glyph), turning names into
+    fragments like "ode] || ENGINE_".
+    """
+    return source_bytes[node.start_byte : node.end_byte].decode(
+        "utf-8", errors="replace"
+    )
 
 
 def _unquote(value: str) -> str:
@@ -157,6 +167,7 @@ def _parse_js_family(content: str, root, family: str) -> dict:
     result = _base_result(family)
     result["line_count"] = content.count("\n") + 1
 
+    source_bytes = content.encode("utf-8")
     symbols = result["symbols"]
     calls = result["calls"]
     exports = result["exports"]
@@ -179,10 +190,10 @@ def _parse_js_family(content: str, root, family: str) -> dict:
         if callee_node is None:
             return
         if callee_node.type == "identifier":
-            callee = _text(callee_node, content)
+            callee = _text(callee_node, source_bytes)
         elif callee_node.type == "member_expression":
             property_node = callee_node.child_by_field_name("property")
-            callee = _text(property_node, content) if property_node else None
+            callee = _text(property_node, source_bytes) if property_node else None
         else:
             callee = None
         if not callee:
@@ -200,8 +211,8 @@ def _parse_js_family(content: str, root, family: str) -> dict:
 
         if node_type == "import_statement":
             source_node = node.child_by_field_name("source")
-            source_text = _unquote(_text(source_node, content)) if source_node else ""
-            statement = _text(node, content)
+            source_text = _unquote(_text(source_node, source_bytes)) if source_node else ""
+            statement = _text(node, source_bytes)
             names: list[str] = []
             default_match = _IMPORT_DEFAULT_RE.search(statement)
             if default_match:
@@ -235,13 +246,13 @@ def _parse_js_family(content: str, root, family: str) -> dict:
                 for child in node.children:
                     if child.type in {"identifier", "member_expression"}:
                         exports.append(
-                            {"name": _text(child, content), "type": "symbol", "line": _line(child)}
+                            {"name": _text(child, source_bytes), "type": "symbol", "line": _line(child)}
                         )
             return
 
         if node_type in _CLASS_TYPES:
             name_node = node.child_by_field_name("name")
-            name = _text(name_node, content) if name_node else "<anonymous>"
+            name = _text(name_node, source_bytes) if name_node else "<anonymous>"
             symbols.append(
                 _symbol(name, "class", _line(node), _end_line(node), nearest_class(), exported)
             )
@@ -253,7 +264,7 @@ def _parse_js_family(content: str, root, family: str) -> dict:
 
         if node_type in _FUNCTION_TYPES:
             name_node = node.child_by_field_name("name")
-            name = _text(name_node, content) if name_node else "<anonymous>"
+            name = _text(name_node, source_bytes) if name_node else "<anonymous>"
             symbols.append(
                 _symbol(name, "function", _line(node), _end_line(node), nearest_class(), exported)
             )
@@ -265,7 +276,7 @@ def _parse_js_family(content: str, root, family: str) -> dict:
 
         if node_type in _TYPE_SYMBOL_TYPES:
             name_node = node.child_by_field_name("name")
-            name = _text(name_node, content) if name_node else "<anonymous>"
+            name = _text(name_node, source_bytes) if name_node else "<anonymous>"
             symbols.append(
                 _symbol(
                     name,
@@ -286,7 +297,7 @@ def _parse_js_family(content: str, root, family: str) -> dict:
                 and value_node is not None
                 and value_node.type in {"arrow_function", "function_expression", "function"}
             ):
-                name = _text(name_node, content)
+                name = _text(name_node, source_bytes)
                 symbols.append(
                     _symbol(
                         name,
@@ -304,7 +315,7 @@ def _parse_js_family(content: str, root, family: str) -> dict:
 
         if node_type == "method_definition":
             name_node = node.child_by_field_name("name")
-            name = _text(name_node, content) if name_node else "<anonymous>"
+            name = _text(name_node, source_bytes) if name_node else "<anonymous>"
             owner = nearest_class()
             qualified = f"{owner}.{name}" if owner else name
             symbols.append(
@@ -338,6 +349,7 @@ def _parse_go(content: str, root) -> dict:
     result = _base_result("go")
     result["line_count"] = content.count("\n") + 1
 
+    source_bytes = content.encode("utf-8")
     symbols = result["symbols"]
     calls = result["calls"]
 
@@ -348,7 +360,7 @@ def _parse_go(content: str, root) -> dict:
 
         if node_type == "function_declaration":
             name_node = node.child_by_field_name("name")
-            name = _text(name_node, content) if name_node else "<anonymous>"
+            name = _text(name_node, source_bytes) if name_node else "<anonymous>"
             symbols.append(_symbol(name, "function", _line(node), _end_line(node)))
             scope_stack.append(name)
             for child in node.children:
@@ -361,10 +373,10 @@ def _parse_go(content: str, root) -> dict:
             receiver_node = node.child_by_field_name("receiver")
             receiver = ""
             if receiver_node is not None:
-                receiver_text = _text(receiver_node, content).strip("()")
+                receiver_text = _text(receiver_node, source_bytes).strip("()")
                 parts = [part for part in receiver_text.replace("*", " ").split() if part]
                 receiver = parts[-1] if parts else ""
-            name = _text(name_node, content) if name_node else "<anonymous>"
+            name = _text(name_node, source_bytes) if name_node else "<anonymous>"
             symbols.append(
                 _symbol(name, "method", _line(node), _end_line(node), parent=receiver)
             )
@@ -384,11 +396,11 @@ def _parse_go(content: str, root) -> dict:
                     else None
                 )
                 if symbol_type:
-                    name = _text(name_node, content)
+                    name = _text(name_node, source_bytes)
                     symbols.append(
                         _symbol(name, symbol_type, _line(node), _end_line(node))
                     )
-                    if symbol_type == "struct" and "gorm.Model" in _text(type_node, content):
+                    if symbol_type == "struct" and "gorm.Model" in _text(type_node, source_bytes):
                         result["db_models"].append(name)
             return
 
@@ -403,11 +415,11 @@ def _parse_go(content: str, root) -> dict:
             if children:
                 alias_candidate = children[0]
                 if alias_candidate.type == "package_identifier":
-                    alias = _text(alias_candidate, content)
+                    alias = _text(alias_candidate, source_bytes)
             if path_node is not None:
                 result["imports"].append(
                     {
-                        "source": _unquote(_text(path_node, content)),
+                        "source": _unquote(_text(path_node, source_bytes)),
                         "names": [],
                         "alias": alias,
                         "is_relative": False,
@@ -421,10 +433,10 @@ def _parse_go(content: str, root) -> dict:
             callee = None
             if function_node is not None:
                 if function_node.type == "identifier":
-                    callee = _text(function_node, content)
+                    callee = _text(function_node, source_bytes)
                 elif function_node.type == "selector_expression":
                     property_node = function_node.child_by_field_name("field")
-                    callee = _text(property_node, content) if property_node else None
+                    callee = _text(property_node, source_bytes) if property_node else None
             caller = scope_stack[-1] if scope_stack else None
             if callee:
                 calls.append({"caller": caller, "callee": callee, "line": _line(node)})
@@ -455,6 +467,7 @@ def _parse_java(content: str, root) -> dict:
     result = _base_result("java")
     result["line_count"] = content.count("\n") + 1
 
+    source_bytes = content.encode("utf-8")
     symbols = result["symbols"]
     calls = result["calls"]
 
@@ -466,7 +479,7 @@ def _parse_java(content: str, root) -> dict:
 
         if node_type in _CLASS_DECLARATION_TYPES:
             name_node = node.child_by_field_name("name")
-            name = _text(name_node, content) if name_node else "<anonymous>"
+            name = _text(name_node, source_bytes) if name_node else "<anonymous>"
             symbols.append(
                 _symbol(
                     name,
@@ -484,7 +497,7 @@ def _parse_java(content: str, root) -> dict:
 
         if node_type in {"method_declaration", "constructor_declaration"}:
             name_node = node.child_by_field_name("name")
-            name = _text(name_node, content) if name_node else "<anonymous>"
+            name = _text(name_node, source_bytes) if name_node else "<anonymous>"
             owner = class_stack[-1] if class_stack else None
             symbols.append(
                 _symbol(name, "method", _line(node), _end_line(node), parent=owner)
@@ -496,7 +509,7 @@ def _parse_java(content: str, root) -> dict:
             return
 
         if node_type == "import_declaration":
-            statement = _text(node, content)
+            statement = _text(node, source_bytes)
             source = statement
             source = re.sub(r"^import\s+", "", source)
             source = re.sub(r"^static\s+", "", source)
@@ -519,7 +532,7 @@ def _parse_java(content: str, root) -> dict:
                 calls.append(
                     {
                         "caller": callable_stack[-1] if callable_stack else None,
-                        "callee": _text(name_node, content),
+                        "callee": _text(name_node, source_bytes),
                         "line": _line(node),
                     }
                 )

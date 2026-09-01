@@ -10,6 +10,61 @@ from typing import Any
 
 MAX_CHUNK_CHARS = 6_000
 MODULE_PREAMBLE_MAX_CHARS = 2_000
+# Gaps between symbols longer than this become explicit "section" chunks so
+# module-level code after the first symbol is never silently unindexed.
+SECTION_GAP_MIN_LINES = 4
+SECTION_MAX_CHARS = 4_000
+# Deterministic fallback windowing.
+FALLBACK_WINDOW_LINES = 50
+
+
+def build_fallback_chunks(content: str) -> list[dict[str, Any]]:
+    """Deterministic line-bounded chunks when no semantic structure exists.
+
+    Guarantees for non-empty content:
+    - every non-blank line lands in exactly one chunk (no overlap, no gaps)
+    - exact 1-based line numbers preserved
+    - bounded size in both lines and characters
+    - chunks > 0 unless the file is entirely blank
+    """
+    lines = content.splitlines()
+    chunks: list[dict[str, Any]] = []
+    position = 0
+    total = len(lines)
+
+    while position < total:
+        # Skip blank runs between windows.
+        if not lines[position].strip():
+            position += 1
+            continue
+
+        end = min(total, position + FALLBACK_WINDOW_LINES)
+        text_lines = lines[position:end]
+
+        # Shrink the window if raw character budget would be exceeded,
+        # keeping at least one line to guarantee forward progress.
+        while (
+            len(text_lines) > 1
+            and len("\n".join(text_lines)) > MAX_CHUNK_CHARS
+        ):
+            end -= 1
+            text_lines = lines[position:end]
+
+        chunk_text = "\n".join(text_lines)
+        chunks.append(
+            {
+                "start_line": position + 1,
+                "end_line": end,
+                "content": chunk_text,
+                "symbol_names": [],
+                "parent_symbol": None,
+                "truncated": False,
+                "kind": "fallback",
+            }
+        )
+        position = end
+
+    return chunks
 
 
 def build_chunks(
@@ -51,6 +106,7 @@ def build_chunks(
                     "symbol_names": ["<module>"],
                     "parent_symbol": None,
                     "truncated": len(preamble_text) > MODULE_PREAMBLE_MAX_CHARS,
+                    "kind": "preamble",
                 }
             )
 
@@ -71,6 +127,7 @@ def build_chunks(
                     "symbol_names": [symbol["name"]],
                     "parent_symbol": None,
                     "truncated": False,
+                    "kind": "symbol",
                 }
             )
             continue
@@ -102,6 +159,7 @@ def build_chunks(
                         "symbol_names": [child["name"]],
                         "parent_symbol": symbol["name"],
                         "truncated": truncated,
+                        "kind": "symbol",
                     }
                 )
         else:
@@ -124,12 +182,62 @@ def build_chunks(
                         "symbol_names": [symbol["name"]],
                         "parent_symbol": None,
                         "truncated": part_index < total_parts or len(piece) >= MAX_CHUNK_CHARS,
+                        "kind": "symbol",
                     }
                 )
                 position += pieces_lines
                 part_index += 1
 
-    return [chunk for chunk in chunks if chunk["content"].strip()]
+    chunks = [chunk for chunk in chunks if chunk["content"].strip()]
+
+    return _fill_uncovered_sections(chunks, lines)
+
+
+def _fill_uncovered_sections(
+    chunks: list[dict[str, Any]], lines: list[str]
+) -> list[dict[str, Any]]:
+    """Turn inter-symbol gaps into bounded 'section' chunks.
+
+    Module-level statements AFTER the first symbol (route registrations,
+    wiring, constants) previously fell outside every symbol's range and
+    were silently unindexed. Gaps longer than SECTION_GAP_MIN_LINES become
+    explicit section chunks; short seams stay unchunked on purpose.
+    """
+    if not chunks:
+        return chunks
+
+    ordered = sorted(chunks, key=lambda c: c["start_line"])
+    sections: list[dict[str, Any]] = []
+    cursor = 1
+
+    def _maybe_section(gap_start: int, gap_end: int) -> None:
+        if gap_end - gap_start + 1 < SECTION_GAP_MIN_LINES:
+            return
+        gap_text = "\n".join(lines[gap_start - 1 : gap_end]).strip()
+        if not gap_text:
+            return
+        truncated = len(gap_text) > SECTION_MAX_CHARS
+        sections.append(
+            {
+                "start_line": gap_start,
+                "end_line": gap_end,
+                "content": gap_text[:SECTION_MAX_CHARS],
+                "symbol_names": ["<section>"],
+                "parent_symbol": None,
+                "truncated": truncated,
+                "kind": "section",
+            }
+        )
+
+    for chunk in ordered:
+        _maybe_section(cursor, chunk["start_line"] - 1)
+        cursor = max(cursor, chunk["end_line"] + 1)
+
+    # Trailing module-level code AFTER the last chunk is a gap too.
+    _maybe_section(cursor, len(lines))
+
+    result = sorted(ordered + sections, key=lambda c: c["start_line"])
+    return result
 
 
 def build_search_text(

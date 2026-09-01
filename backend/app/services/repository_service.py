@@ -9,6 +9,7 @@ import base64
 import mimetypes
 
 from app.config.settings import settings
+from app.intelligence.classification import ALL_NON_TEXT_EXTENSIONS as BINARY_EXTENSIONS
 from app.intelligence.github_client import gh_get_json
 from app.intelligence.ingestion import parse_repo_url
 
@@ -40,27 +41,13 @@ def ensure_public_repository(metadata: dict) -> dict:
         raise RepositoryNotAccessible(REPOSITORY_NOT_FOUND_DETAIL)
     return metadata
 
-BINARY_EXTENSIONS = {
-    ".png", ".jpg", ".jpeg", ".gif", ".bmp", ".webp", ".ico",
-    ".tif", ".tiff", ".avif", ".heic",
-    ".pdf", ".zip", ".gz", ".bz2", ".xz", ".tar", ".rar", ".7z",
-    ".exe", ".dll", ".so", ".dylib", ".bin", ".o", ".a", ".lib",
-    ".wasm", ".pyc", ".class", ".jar", ".apk",
-    ".mp3", ".mp4", ".mov", ".avi", ".mkv", ".wav", ".ogg", ".webm", ".flac",
-    ".ttf", ".otf", ".woff", ".woff2", ".eot",
-    ".db", ".sqlite", ".sqlite3", ".psd", ".ai", ".sketch", ".blend",
-    ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx",
-}
-
 
 def looks_binary(file_path: str, raw_bytes: bytes) -> bool:
-    name = file_path.rsplit("/", 1)[-1]
+    """Central classification decides; null-byte sniffing is the fallback."""
+    from app.intelligence.classification import is_binary_path as centrally_binary
 
-    if "." in name:
-        extension = f".{name.rsplit('.', 1)[1].lower()}"
-
-        if extension in BINARY_EXTENSIONS:
-            return True
+    if centrally_binary(file_path):
+        return True
 
     # Null byte sniffing catches unknown binary formats.
     return b"\x00" in raw_bytes[:8192]

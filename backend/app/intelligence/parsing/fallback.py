@@ -33,6 +33,102 @@ IMPORT_JAVA_RE = re.compile(r"^\s*import\s+(?:static\s+)?([A-Za-z0-9_.]+)\s*;")
 INDENTATION_FUNC_RE = re.compile(r"^(\s*)(?:async\s+)?def\s+([A-Za-z0-9_]+)")
 INDENTATION_CLASS_RE = re.compile(r"^(\s*)class\s+([A-Za-z0-9_]+)")
 
+# Brace-block search must stay bounded: pathological one-liner soup can't
+# make us scan an entire huge file per symbol.
+_MAX_BRACE_SCAN_LINES = 2_000
+
+
+def _last_nonblank_line(lines: list[str]) -> int:
+    for index in range(len(lines) - 1, -1, -1):
+        if lines[index].strip():
+            return index + 1
+    return len(lines)
+
+
+def _brace_block_end(lines: list[str], start_index: int) -> int | None:
+    """1-based end line of the {...} block opening on/after start_index.
+
+    Depth is counted naively (string/comment contents can skew it), which
+    is acceptable for a best-effort FALLBACK range: the result is always
+    bounded and never overlaps the next symbol arbitrarily.
+    Returns None when no balanced block is found within the scan budget.
+    """
+    depth = 0
+    seen_open = False
+    for offset in range(_MAX_BRACE_SCAN_LINES):
+        index = start_index + offset
+        if index >= len(lines):
+            break
+        line = lines[index]
+        for char in line:
+            if char == "{":
+                depth += 1
+                seen_open = True
+            elif char == "}":
+                depth -= 1
+                if seen_open and depth <= 0:
+                    return index + 1
+    return None
+
+
+def _assign_brace_language_ranges(symbols: list[dict], lines: list[str]) -> None:
+    """Bound each symbol's range by its brace block (or the next symbol)."""
+    ordered = sorted(symbols, key=lambda s: s["line_start"])
+    starts = [s["line_start"] for s in ordered]
+    file_end = _last_nonblank_line(lines)
+    for position, symbol in enumerate(ordered):
+        start_index = symbol["line_start"] - 1
+        next_start = (
+            starts[position + 1] - 1 if position + 1 < len(ordered) else len(lines)
+        )
+        end = _brace_block_end(lines, start_index)
+        if end is None or end > next_start:
+            # No resolvable block (single-statement funcs, heuristics miss):
+            # fall back to just before the next symbol — bounded either way.
+            end = max(symbol["line_start"], min(next_start, file_end))
+        symbol["line_end"] = max(symbol["line_start"], end)
+
+
+def _scope_end_line(lines: list[str], start_line: int, indent: int) -> int:
+    """1-based last line of a scope opened at `indent` on `start_line`.
+
+    A scope ends right before the first subsequent non-blank, non-comment
+    line whose indentation is <= the opening indent — real Python block
+    semantics, not just "wherever the next def happens to be".
+    """
+    for index in range(start_line, len(lines)):  # 0-based scan from next line
+        line = lines[index]
+        if not line.strip():
+            continue
+        stripped = line.lstrip()
+        if stripped.startswith("#"):
+            continue
+        current_indent = len(line) - len(line.lstrip())
+        if current_indent <= indent:
+            return index  # previous 1-based line = index
+    return len(lines)
+
+
+def _close_python_ranges(symbols: list[dict], lines: list[str]) -> None:
+    """Indentation-aware range closing for regex-parsed Python.
+
+    Each def/class covers its real body (through nested defs and trailing
+    statements at deeper indent) and closes at its true dedent point —
+    never a signature-only one-liner, never an EOF explosion.
+    """
+    file_end = _last_nonblank_line(lines)
+    for symbol in symbols:
+        indent = symbol.pop("_indent", 0)
+        raw_end = _scope_end_line(lines, symbol["line_start"], indent)
+        end = min(raw_end, file_end)
+        symbol["line_end"] = max(symbol["line_start"], end)
+
+    # Sanity: ranges stay inside the file even if heuristics disagree.
+    for symbol in symbols:
+        if symbol["line_end"] < symbol["line_start"]:
+            symbol["line_end"] = symbol["line_start"]
+        symbol["line_end"] = min(symbol["line_end"], len(lines))
+
 
 def parse(content: str, file_path: str) -> dict:
     language = detect_language(file_path)
@@ -55,7 +151,9 @@ def parse(content: str, file_path: str) -> dict:
                 indent = len(indent_match.group(1))
                 while stack and stack[-1][0] >= indent:
                     stack.pop()
-                symbols.append(_symbol(indent_match.group(2), "class", index, stack, stack_indent=indent))
+                symbol = _symbol(indent_match.group(2), "class", index, stack)
+                symbol["_indent"] = indent
+                symbols.append(symbol)
                 stack.append((indent, indent_match.group(2)))
                 continue
 
@@ -65,8 +163,10 @@ def parse(content: str, file_path: str) -> dict:
                 while stack and stack[-1][0] >= indent:
                     stack.pop()
                 name = indent_match.group(2)
-                symbol_type = "method" if stack and any(True for _ in stack) else "function"
-                symbols.append(_symbol(name, symbol_type, index, stack, stack_indent=indent))
+                symbol_type = "method" if stack else "function"
+                symbol = _symbol(name, symbol_type, index, stack)
+                symbol["_indent"] = indent
+                symbols.append(symbol)
                 stack.append((indent, name))
                 continue
 
@@ -162,10 +262,12 @@ def parse(content: str, file_path: str) -> dict:
                 )
                 continue
 
-    # Close python symbol ranges.
-    for symbol in symbols:
-        if not symbol.get("line_end") or symbol["line_end"] < symbol["line_start"]:
-            symbol["line_end"] = line_count
+    # Realistic ranges: bounded bodies, never EOF explosions, never
+    # signature-only one-liners.
+    if is_python and symbols:
+        _close_python_ranges(symbols, lines)
+    elif symbols:
+        _assign_brace_language_ranges(symbols, lines)
 
     endpoints = extract_endpoints(content)
     associate_handlers(endpoints, symbols)
@@ -185,7 +287,7 @@ def parse(content: str, file_path: str) -> dict:
     }
 
 
-def _symbol(name: str, symbol_type: str, line: int, stack, stack_indent: int | None = None) -> dict:
+def _symbol(name: str, symbol_type: str, line: int, stack) -> dict:
     parent = stack[-1][1] if stack else None
     return {
         "name": name,

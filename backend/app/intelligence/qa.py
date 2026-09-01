@@ -63,6 +63,10 @@ def _validate_question(question: str) -> str:
         raise ValueError(
             "Please enter a more specific repository question (at least 8 characters)."
         )
+    if len(cleaned) > 1000:
+        raise ValueError(
+            "Question is too long (maximum 1000 characters). Please shorten it."
+        )
     return cleaned
 
 
@@ -120,15 +124,15 @@ async def _validate_citations(
     stored_paths: set[str] = set()
     for start in range(0, len(cited), 10):
         batch = cited[start : start + 10]
+        # $in cannot contain $regex operators ("cannot nest $ under $in");
+        # an $or of anchored suffix regexes expresses the same intent.
         cursor = repository_files_collection.find(
             {
                 "repository_id": repository_id,
-                "path": {
-                    "$in": [
-                        {"$regex": re.escape(path) + "$", "$options": "i"}
-                        for path in batch
-                    ]
-                },
+                "$or": [
+                    {"path": {"$regex": re.escape(path) + "$", "$options": "i"}}
+                    for path in batch
+                ],
             },
             {"path": 1},
         )
@@ -170,12 +174,13 @@ async def ask_repository_question(
         raise ValueError("Repository not found.")
 
     index_status = (repository.get("index") or {}).get("status")
-    if index_status != "ready":
-        if index_status == "failed":
-            raise ValueError(
-                f"Repository indexing failed: "
-                f"{(repository.get('index') or {}).get('error') or 'unknown error'}"
-            )
+    if index_status == "failed":
+        raise ValueError(
+            f"Repository indexing failed: "
+            f"{(repository.get('index') or {}).get('error') or 'unknown error'}. "
+            "Re-run indexing before asking questions."
+        )
+    if index_status not in {"ready", "partial"}:
         raise ValueError(
             "Repository is still being indexed. Please wait until its index status is ready."
         )
@@ -187,7 +192,11 @@ async def ask_repository_question(
     )
 
     if not retrieval["evidence"]:
-        raise ValueError("No indexed source code is available for this repository.")
+        # Only reachable when the index genuinely holds zero usable chunks.
+        raise ValueError(
+            "No indexed source code is available for this repository yet. "
+            "Try re-running indexing from the workspace, then ask again."
+        )
 
     context_sections = ""
     if retrieval["overview_excerpt"]:
