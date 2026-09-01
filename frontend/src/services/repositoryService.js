@@ -37,12 +37,33 @@ export const getFileContent = async (repoUrl, filePath, config = {}) => {
   return response.data;
 };
 
-// Analyze one source file with the file-level AI endpoint.
-export const analyzeCodeWithAI = async (code, filePath) => {
-  const response = await api.post("/ai/analyze", {
-    code,
-    file_path: filePath,
-  });
+// Analyze one indexed file through the persistent, revision-aware
+// file-analysis pipeline. Idempotent: existing results are reused without a
+// new Groq call; running units return their job instead of duplicating it;
+// failed/stale units may safely be retried (force=true re-runs even when a
+// current result exists).
+export const analyzeRepositoryFile = async (
+  repositoryId,
+  path,
+  { force = false } = {}
+) => {
+  const response = await api.post(
+    `/repositories/${repositoryId}/files/analyze`,
+    { path, force }
+  );
+  return response.data;
+};
+
+// Explicit per-file analysis state:
+// { state: "available" | "running" | "missing" | "failed" | "stale",
+//   analysis?, error?, reason?, job_id? }.
+// The backend resolves this from persisted provenance — the frontend never
+// derives it from repository-global state.
+export const getFileAnalysisState = async (repositoryId, path) => {
+  const response = await api.get(
+    `/repositories/${repositoryId}/files/analysis`,
+    { params: { path } }
+  );
   return response.data;
 };
 
@@ -61,11 +82,6 @@ export const startRepositoryAIAnalysis = async (repoUrl, { force = false } = {})
 export const getRepositoryAIAnalysis = async (jobId) => {
   const response = await api.get(`/repositories/analyze-ai/${jobId}`);
   return response.data;
-};
-
-// Backward-compatible helper. Existing callers can still start the job.
-export const analyzeRepositoryWithAI = async (repoUrl) => {
-  return startRepositoryAIAnalysis(repoUrl);
 };
 
 // ============================================================

@@ -334,20 +334,6 @@ const Dashboard = () => {
     });
   };
 
-  const handleDetailedAnalysis = () => {
-    if (!repository) {
-      return;
-    }
-
-    sessionStorage.setItem(
-      "gitScrapperRepoUrl",
-      repository.html_url ||
-        `https://github.com/${repository.full_name}`
-    );
-
-    navigate("/analyses/repository");
-  };
-
   const closeSidebar = () => {
     setSidebarOpen(false);
   };
@@ -684,17 +670,6 @@ const Dashboard = () => {
                     className="rounded-lg bg-purple-600 px-4 py-2 text-xs font-semibold text-white transition hover:bg-purple-700"
                   >
                     Open Repository
-                    <ArrowRight
-                      size={13}
-                      className="ml-1 inline"
-                    />
-                  </button>
-
-                  <button
-                    onClick={handleDetailedAnalysis}
-                    className="rounded-lg border border-purple-200 bg-white px-4 py-2 text-xs font-semibold text-purple-600 transition hover:bg-purple-50"
-                  >
-                    Legacy AI Report
                     <ArrowRight
                       size={13}
                       className="ml-1 inline"

@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   AlertTriangle,
   Boxes,
@@ -9,13 +9,216 @@ import {
   Layers,
   Loader2,
   Network,
+  RefreshCw,
   Server,
   ShieldCheck,
   Sparkles,
 } from "lucide-react";
 
-import { getIntelligence } from "../../services/repositoryService";
+import {
+  getIntelligence,
+  getRepositoryAIAnalysis,
+  startRepositoryAIAnalysis,
+} from "../../services/repositoryService";
 import FlowChain from "./FlowChain";
+
+const JOB_POLL_INTERVAL = 2500;
+const TERMINAL_JOB_STATUSES = new Set(["completed", "failed"]);
+
+const AiAnalysisCard = ({ data, onRefreshed }) => {
+  const repository = data?.repository || {};
+  const repoUrl =
+    repository.html_url ||
+    (repository.full_name
+      ? `https://github.com/${repository.full_name}`
+      : "");
+
+  const [job, setJob] = useState(null);
+  const [starting, setStarting] = useState(false);
+  const [error, setError] = useState("");
+  const pollRef = useRef(null);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      if (pollRef.current) clearTimeout(pollRef.current);
+    };
+  }, []);
+
+  const stopPolling = () => {
+    if (pollRef.current) clearTimeout(pollRef.current);
+    pollRef.current = null;
+  };
+
+  const startPolling = useCallback(
+    (jobId) => {
+      stopPolling();
+      const poll = async () => {
+        try {
+          const payload = await getRepositoryAIAnalysis(jobId);
+          if (!mountedRef.current) return;
+
+          const nextJob = payload.job || null;
+          setJob(nextJob);
+
+          if (
+            nextJob &&
+            TERMINAL_JOB_STATUSES.has(nextJob.status)
+          ) {
+            stopPolling();
+            // A finished run changes what /intelligence reports — reload it.
+            onRefreshed?.();
+            return;
+          }
+        } catch {
+          // Transient polling errors are non-fatal; keep trying.
+        }
+        if (mountedRef.current) {
+          pollRef.current = setTimeout(poll, JOB_POLL_INTERVAL);
+        }
+      };
+      pollRef.current = setTimeout(poll, JOB_POLL_INTERVAL);
+    },
+    [onRefreshed]
+  );
+
+  const handleStart = async (force = false) => {
+    if (!repoUrl || starting) return;
+
+    setStarting(true);
+    setError("");
+
+    try {
+      const payload = await startRepositoryAIAnalysis(repoUrl, { force });
+      if (!mountedRef.current) return;
+
+      const nextJob = payload.job || null;
+      setJob(nextJob);
+      if (
+        nextJob &&
+        !TERMINAL_JOB_STATUSES.has(nextJob.status)
+      ) {
+        startPolling(nextJob.job_id);
+      } else {
+        onRefreshed?.();
+      }
+    } catch (err) {
+      if (mountedRef.current) {
+        setError(
+          err?.response?.data?.detail ||
+            err?.message ||
+            "Unable to start the AI analysis."
+        );
+      }
+    } finally {
+      if (mountedRef.current) setStarting(false);
+    }
+  };
+
+  const analysisStatus = data?.status || data?.quality?.status || null;
+  const isStale = Boolean(data?.analysis && !data.analysis_current);
+  const fileEvidence = data?.file_analyses || null;
+  const runningJob =
+    job && !TERMINAL_JOB_STATUSES.has(job.status) ? job : null;
+
+  return (
+    <section className="rounded-2xl border border-slate-800 bg-slate-900/50 p-5">
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <div className="min-w-0">
+          <h3 className="flex items-center gap-2 text-sm font-semibold tracking-wide text-slate-200">
+            <Sparkles size={15} className="text-purple-400" />
+            Repository AI Analysis
+          </h3>
+          <p className="mt-1 text-[11px] leading-4 text-slate-500">
+            Staged interpretation of the indexed evidence. Browsing never
+            waits for it.
+          </p>
+        </div>
+
+        {!runningJob && (
+          <button
+            onClick={() =>
+              handleStart(Boolean(data?.analysis))
+            }
+            disabled={starting || !repoUrl}
+            className="inline-flex shrink-0 items-center gap-1.5 rounded-lg bg-purple-600 px-3 py-2 text-xs font-semibold text-white transition hover:bg-purple-700 disabled:cursor-not-allowed disabled:opacity-50"
+          >
+            {starting ? (
+              <Loader2 size={13} className="animate-spin" />
+            ) : (
+              <RefreshCw size={13} />
+            )}
+            {!data?.analysis
+              ? "Generate AI analysis"
+              : isStale
+                ? "Refresh for current revision"
+                : "Re-run AI analysis"}
+          </button>
+        )}
+      </div>
+
+      {/* Explicit staleness: old reports are never presented as current */}
+      {data?.analysis && (
+        <div className="mt-3 flex flex-wrap items-center gap-2 text-[11px]">
+          <span
+            className={`rounded-md px-2 py-1 font-semibold ${
+              isStale
+                ? "bg-amber-500/10 text-amber-300"
+                : "bg-emerald-500/10 text-emerald-300"
+            }`}
+          >
+            {isStale
+              ? "Report predates current revision"
+              : "Report matches current revision"}
+          </span>
+          {analysisStatus && (
+            <span className="rounded-md bg-slate-800 px-2 py-1 capitalize text-slate-400">
+              quality: {analysisStatus}
+            </span>
+          )}
+        </div>
+      )}
+
+      {runningJob && (
+        <div className="mt-3 rounded-xl border border-purple-800/50 bg-purple-950/30 p-3">
+          <div className="flex items-center justify-between gap-2 text-[11px] text-slate-400">
+            <span className="flex items-center gap-1.5">
+              <Loader2 size={12} className="animate-spin text-purple-300" />
+              {runningJob.phase || "working"}
+            </span>
+            <span>{Math.round(runningJob.progress || 0)}%</span>
+          </div>
+          <div className="mt-2 h-1.5 overflow-hidden rounded-full bg-slate-800">
+            <div
+              className="h-full rounded-full bg-purple-500 transition-all duration-500"
+              style={{
+                width: `${Math.min(100, Math.max(3, runningJob.progress || 0))}%`,
+              }}
+            />
+          </div>
+        </div>
+      )}
+
+      {error ? (
+        <p className="mt-3 text-[11px] text-red-400">{error}</p>
+      ) : null}
+
+      {/* Progressive per-file evidence */}
+      {fileEvidence && (
+        <p className="mt-3 text-[11px] text-slate-500">
+          Per-file intelligence so far:{" "}
+          <span className="text-emerald-300">{fileEvidence.available}</span>{" "}
+          available
+          {fileEvidence.running > 0 && `, ${fileEvidence.running} running`}
+          {fileEvidence.failed > 0 && `, ${fileEvidence.failed} failed`} —
+          open any file in the workspace to analyze it individually.
+        </p>
+      )}
+    </section>
+  );
+};
 
 const SEVERITY_STYLES = {
   critical: "border-red-500/40 bg-red-500/10 text-red-300",
@@ -96,6 +299,20 @@ const IntelligencePanel = ({ repositoryId, onSelectFile }) => {
     };
   }, [repositoryId]);
 
+  // Reload without flashing the loading state (used after an AI job
+  // finishes so progressive evidence appears immediately). Setting state
+  // after unmount is a safe no-op in modern React, so no mounted-ref is
+  // needed here.
+  const refreshData = useCallback(async () => {
+    if (!repositoryId) return;
+    try {
+      const result = await getIntelligence(repositoryId);
+      setData(result);
+    } catch {
+      // Keep showing previous data on a transient refresh failure.
+    }
+  }, [repositoryId]);
+
   if (!repositoryId) {
     return (
       <p className="text-sm text-slate-400">
@@ -139,6 +356,9 @@ const IntelligencePanel = ({ repositoryId, onSelectFile }) => {
 
   return (
     <div className="space-y-5">
+      {/* Repository-wide AI analysis: explicit trigger, staleness, progress */}
+      <AiAnalysisCard data={data} onRefreshed={refreshData} />
+
       {/* Honest analysis status banner */}
       {statusBadge && (
         <div className={`rounded-2xl border p-4 text-xs leading-5 ${statusBadge.cls}`}>

@@ -11,7 +11,6 @@ import Register from "./pages/auth/Register";
 import Dashboard from "./pages/Dashboard";
 import RepositoryWorkspace from "./pages/RepositoryWorkspace";
 import AnalysisDetails from "./pages/AnalysisDetails";
-import RepositoryAnalysis from "./pages/RepositoryAnalysis";
 
 function ProtectedPage({ children }) {
   return <ProtectedRoute>{children}</ProtectedRoute>;
@@ -86,14 +85,8 @@ function App() {
               }
             />
 
-            <Route
-              path="/analyses/repository"
-              element={
-                <ProtectedPage>
-                  <RepositoryAnalysis />
-                </ProtectedPage>
-              }
-            />
+            {/* Repository-wide AI analysis lives inside the workspace's
+                Intelligence tab; the standalone report page was retired. */}
 
             {/* Legacy/dead links land somewhere useful instead of bouncing
                 through the wildcard back to the dashboard silently. */}
@@ -104,7 +97,7 @@ function App() {
 
             <Route
               path="/analyses"
-              element={<Navigate to="/analyses/repository" replace />}
+              element={<Navigate to="/dashboard" replace />}
             />
 
             <Route

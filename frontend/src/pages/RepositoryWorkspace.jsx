@@ -23,13 +23,13 @@ import {
 import { useAuth } from "../context/auth-context";
 import { useRepository } from "../context/repository-context";
 import {
-  analyzeCodeWithAI,
   getFileContent,
   getIndexedFiles,
   getRepositoryTree,
   getSymbols,
 } from "../services/repositoryService";
 import FileTree from "../components/repository/FileTree";
+import FileAnalysisPanel from "../components/repository/FileAnalysisPanel";
 import IndexProgressBar from "../components/repository/IndexProgressBar";
 import IntelligencePanel from "../components/repository/IntelligencePanel";
 import DependencyGraph from "../components/repository/DependencyGraph";
@@ -179,9 +179,6 @@ const RepositoryWorkspace = () => {
   const [loadingFile, setLoadingFile] = useState(false);
   const fileRequestRef = useRef(null);
   const [fileError, setFileError] = useState("");
-
-  const [analyzingCode, setAnalyzingCode] = useState(false);
-  const [aiError, setAiError] = useState("");
 
   const [activeTab, setActiveTab] = useState(
     locationState?.initialTab || "overview"
@@ -451,7 +448,6 @@ const RepositoryWorkspace = () => {
     setFileBinaryUrl("");
     setFileMediaType("");
     setFileError("");
-    setAiError("");
     setLoadingFile(true);
 
     try {
@@ -510,46 +506,23 @@ const RepositoryWorkspace = () => {
     }
   };
 
-  const handleAnalyzeCode = async () => {
-    if (!selectedFile || !fileContent || analyzingCode) {
+  // Open the persisted full report for the selected file. The analysis
+  // comes from the backend's durable store (via FileAnalysisPanel), so a
+  // refresh or re-entry no longer loses it.
+  const handleViewFullReport = (analysis) => {
+    if (!selectedFile || !analysis) {
       return;
     }
 
-    setAnalyzingCode(true);
-    setAiError("");
-
-    try {
-      const response = await analyzeCodeWithAI(
-        fileContent,
-        selectedFile.path
-      );
-
-      const analysisResult = response?.analysis || null;
-
-      if (!analysisResult) {
-        throw new Error("AI returned an empty analysis.");
-      }
-
-      navigate("/analyses/file", {
-        state: {
-          repository,
-          files,
-          file: selectedFile,
-          code: fileContent,
-          analysis: analysisResult,
-        },
-      });
-    } catch (error) {
-      console.error("AI analysis failed:", error);
-
-      setAiError(
-        error?.response?.data?.detail ||
-          error?.message ||
-          "Unable to analyze this file with AI."
-      );
-    } finally {
-      setAnalyzingCode(false);
-    }
+    navigate("/analyses/file", {
+      state: {
+        repository,
+        files,
+        file: selectedFile,
+        code: fileContent,
+        analysis,
+      },
+    });
   };
 
   const downloadTextFile = (content, fileName) => {
@@ -1320,36 +1293,17 @@ const RepositoryWorkspace = () => {
                           <Download size={14} />
                           Download file
                         </button>
-
-                        <button
-                          onClick={handleAnalyzeCode}
-                          disabled={
-                            analyzingCode ||
-                            loadingFile ||
-                            !fileContent
-                          }
-                          className="inline-flex items-center gap-2 rounded-lg bg-purple-600 px-3 py-2 text-xs font-semibold text-white hover:bg-purple-700 disabled:cursor-not-allowed disabled:opacity-50"
-                        >
-                          {analyzingCode ? (
-                            <Loader2
-                              size={14}
-                              className="animate-spin"
-                            />
-                          ) : (
-                            <Sparkles size={14} />
-                          )}
-
-                          {analyzingCode
-                            ? "Analyzing..."
-                            : "Analyze file"}
-                        </button>
                       </div>
                     </div>
 
-                    {aiError ? (
-                      <div className="border-b border-red-900 bg-red-950/40 px-4 py-3 text-sm text-red-300">
-                        {aiError}
-                      </div>
+                    {selectedFile && repositoryId ? (
+                      <FileAnalysisPanel
+                        key={`${repositoryId}:${selectedFile.path}`}
+                        repositoryId={repositoryId}
+                        path={selectedFile.path}
+                        hasContent={Boolean(fileContent)}
+                        onViewFullReport={handleViewFullReport}
+                      />
                     ) : null}
 
                     <div className="min-h-0 flex-1 overflow-auto">
