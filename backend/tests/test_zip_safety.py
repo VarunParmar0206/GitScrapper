@@ -72,7 +72,7 @@ class TestSymlinksAndEncryption:
         info.external_attr = (0o120777 << 16)  # symlink mode
         with zipfile.ZipFile(buffer, "w") as archive:
             archive.writestr(info, "/etc/passwd")
-        with pytest.raises(ArchiveSecurityError, match="[Nn]on-regular"):
+        with pytest.raises(ArchiveSecurityError, match="[Ss]ymlink"):
             _extract(tmp_path, buffer.getvalue())
 
     def test_encrypted_member_helper(self):

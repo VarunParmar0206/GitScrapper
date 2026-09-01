@@ -228,7 +228,7 @@ class FakeJobsWorld:
                 raise NotFoundError(404, "not found")
             return _meta(github_state["private"])
 
-        async def fake_ingestion_tree(repo):
+        async def fake_ingestion_tree(repo, metadata=None):
             return {"tree_sha": "abc", "default_branch": "main"}
 
         monkeypatch.setattr(jobs_module, "fetch_repository_metadata", fake_metadata)

@@ -61,9 +61,20 @@ class TestContextBudget:
         large = allocate_context_budget(30_000)
         assert large.evidence > small.evidence
 
-    def test_minimum_floor_respected(self):
-        tiny = allocate_context_budget(500)  # absurdly small model
-        assert tiny.evidence >= 2_000
+    def test_realistic_budget_keeps_usable_evidence_floor(self):
+        # Realistic deployment budgets must always leave enough evidence
+        # room for at least one packed chunk (the "no indexed source" bug).
+        for total in (7_000, 8_000, 12_000, 30_000):
+            budget = allocate_context_budget(total)
+            assert budget.evidence >= 3_000, f"total={total}"
+
+    def test_tiny_model_never_overflows_prompt(self):
+        # An absurdly small model budget cannot hold a fixed 2000-char
+        # floor plus instructions; the allocator must shrink evidence
+        # instead of promising a prompt that will be rejected outright.
+        tiny = allocate_context_budget(500)
+        assert tiny.evidence <= 250
+        assert tiny.evidence >= 200
 
     def test_defaults_from_settings(self):
         from app.config.settings import settings as app_settings

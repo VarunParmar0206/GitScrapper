@@ -58,7 +58,7 @@ class TestInventoryFromDisk:
         assert source["is_binary"] is False
 
         logo = by_path["logo.png"]
-        assert logo["category"] == "asset"
+        assert logo["category"] == "image"
         assert logo["parse_eligible"] is False
         assert logo["skip_reason"] == "binary_asset"
         assert logo["is_binary"] is True
@@ -71,7 +71,7 @@ class TestInventoryFromDisk:
         assert "dist/bundle.min.js" not in by_path
 
         sniffed = by_path["payload.dat"]
-        assert sniffed["category"] == "asset"
+        assert sniffed["category"] == "binary"
         assert sniffed["is_binary"] is True
 
     def test_vendored_and_build_files_excluded_but_counted(self, extension_like_repo):
@@ -87,9 +87,10 @@ class TestInventoryFromDisk:
         records, _ = build_file_records_from_disk(str(tmp_path))
         assert len(records) == 1
         record = records[0]
-        # Unfamiliar types are kept in the inventory as UNKNOWN/other —
+        # Unfamiliar types are kept in the inventory as unsupported —
         # never silently discarded.
-        assert record["category"] == "other"
+        assert record["category"] == "unsupported"
+        assert record["parse_eligible"] is True
 
 
 class TestTreeExclusionLedger:
