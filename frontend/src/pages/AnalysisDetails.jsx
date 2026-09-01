@@ -19,7 +19,7 @@ const AnalysisDetails = () => {
     const location = useLocation();
     const navigate = useNavigate();
 
-    const { user, userInitials, userPlan } = useAuth();
+    const { user, userInitials, userPlan, logout } = useAuth();
 
     const { repository, file, code, analysis } = location.state || {};
     const data = useMemo(
@@ -67,8 +67,8 @@ const AnalysisDetails = () => {
     };
 
     const handleLogout = () => {
-        // Keep this navigation compatible with the current app.
-        navigate("/login");
+        logout();
+        navigate("/login", { replace: true });
     };
 
     if (!file || !analysis) {
